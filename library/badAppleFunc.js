@@ -1,5 +1,6 @@
 const { Message } = require('discord.js');
-const convertToASCII = require('ascii-converter').default;
+const { charify } = require("charify");
+const fs = require("fs");
 const zeroPad = (num, places) => String(num).padStart(places, '0');
 const MAXFRAME = 6572
 async function playBadApple(args, drawElements, jumpedFrame, width, height) {
@@ -27,19 +28,19 @@ async function playBadApple(args, drawElements, jumpedFrame, width, height) {
                         var filePath = "./frames/BadApple" +
                             frameNum + ".png";
                         var content = frameNum + "Frame\n";
-                        convertToASCII(
-                            filePath.toString(),
-                            {
-                                width: width,
-                                height: height,
-                                grayScale: drawElements
-                            }
-                        ).then(
+
+                        const buffer = fs.readFileSync(filePath.toString());
+                        const result = charify(buffer, {
+                            width: width,
+                            height: height,
+                            charset: drawElements
+                        }).then(
                             (converted) => {
                                 content += converted;
                                 resolve(content);
                             }
                         );
+
                     }).catch((err) => { throw err })
                     temp.push(optFrame);
 

@@ -41,6 +41,9 @@ const cliProgress = require('cli-progress');
 var Meta = require('html-metadata-parser');
 const ytdl = require("@distube/ytdl-core");
 const fluentffmpeg = require('fluent-ffmpeg');
+const pathToFfmpeg = require('ffmpeg-ffprobe-static');
+fluentffmpeg.setFfmpegPath(pathToFfmpeg.ffmpegPath);
+fluentffmpeg.setFfprobePath(pathToFfmpeg.ffprobePath);
 
 const {
     ModalBuilder,
@@ -177,6 +180,7 @@ class DiscordConnectionClass {
                 console.log("REJOIN ERR" + error);
                 this.isDestroyed = true;
             }
+
         })
 
         ///#region tempFix
@@ -240,7 +244,7 @@ class DiscordConnectionClass {
                 this.connection.destroy();
                 this.connection = undefined;
             } catch (error) {
-
+                console.log(`[Leak alert]Something went wrong when destorying connection: <#${error}> `);
             }
         }
         this.isDestroyed = true;
@@ -1152,7 +1156,7 @@ class discord_music {
                         //YTDL
                         //var file_name = videoTitle + "[" + data.videoDetails.videoId + "]" + ".webm";
                         //YTDLP
-                        var file_name = videoTitle + "[" + data.display_id + "]";
+                        var file_name = /*String(this.nowplaying + 1).padStart(3, '0') + "." +*/ videoTitle + "[" + data.display_id + "]";
                         file_name = file_name.replace(/\:|\/|\\|\||\"|\*|\<|\>|\?/g, "");
                         var YTTempUrl = this.format_local_absolute_url(path.join(music_temp_dir, "YTTemp/"))
                         var file_url = this.format_local_absolute_url(path.join(YTTempUrl, file_name + ".webm"));

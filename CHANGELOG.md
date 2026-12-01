@@ -1,5 +1,12 @@
 # change log
 
+## Mein メイド v1.8.6 Stable
+
+- change dep from `ascii-converter` to `charify`
+- add `ffmpeg-ffprobe-static` to keep `fluent-ffmpeg` running
+- update ytdlp and ffmpeg, ffprobe
+- logs when error happens when destorying connections
+
 ## Mein メイド v1.8.5 Stable#hotfix2
 - remove `ytpl` dep
 - update yt-dlp

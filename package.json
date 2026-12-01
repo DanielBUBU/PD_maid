@@ -15,8 +15,8 @@
         "scripts": "build/**/*.js",
         "assets": "views/**/*",
         "targets": [
-            "node22",
-            "node22-linux-x64"
+            "latest",
+            "latest-linux-x64"
         ],
         "outputPath": "build"
     },

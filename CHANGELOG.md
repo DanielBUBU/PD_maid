@@ -6,6 +6,7 @@
 - add `ffmpeg-ffprobe-static` to keep `fluent-ffmpeg` running
 - update ytdlp and ffmpeg, ffprobe
 - logs when error happens when destorying connections
+- update to nodejs v26
 
 ## Mein メイド v1.8.5 Stable#hotfix2
 - remove `ytpl` dep

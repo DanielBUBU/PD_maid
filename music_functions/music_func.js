@@ -813,20 +813,13 @@ class discord_music {
         }
 
         try {
-            if (ytdl.validateURL(inp_url)) {
-                //YTDLP are too slow, but still working
-                var data = await this.is_YTdlp_url(inp_url);
-                if (!data) {
-                    if (callbackF) {
-                        callbackF();
-                    }
-                    return;
-                }
-                title_str = data.fulltitle;
-                video_sec = data.duration;
-                embed_thumbnail = data.thumbnail;
-                uploader_str = data.uploader;
-                var is_LIVE = data.is_live;
+            var YTDLPData = await this.is_YTdlp_url(inp_url);
+            if (YTDLPData) {
+                title_str = YTDLPData.fulltitle;
+                video_sec = YTDLPData.duration;
+                embed_thumbnail = YTDLPData.thumbnail;
+                uploader_str = YTDLPData.uploader;
+                var is_LIVE = YTDLPData.is_live;
 
                 /* var data = await ytdl.getBasicInfo(inp_url, {
                      requestOptions: {
@@ -1099,9 +1092,9 @@ class discord_music {
         if ((!this.discordConnections.length)) {
             this.join_channel(args);
         }
-
-        if (ytdl.validateURL(url)) {
-            this.play_YT_url(url, begin_t, forceD);
+        var YTDLPData = await this.is_YTdlp_url(url);
+        if (YTDLPData) {
+            this.play_YT_url(YTDLPData, begin_t, forceD);
         } else if (await (this.is_GD_url(url))) {
             this.play_GD_url(url, begin_t, forceD);
         } else {
@@ -1113,22 +1106,22 @@ class discord_music {
     }
 
     //#region web urls
-    async play_YT_url(url, begin_t, force_download, fileDead) {
+    async play_YT_url(YTDLPData, begin_t, force_download, fileDead) {
 
         try {
             //YTDLP
             //use old method to prevent lost info
-            var data = await ytDlpWrap.getVideoInfo([
+            /*var data = await ytDlpWrap.getVideoInfo([
                 url,
                 '--js-runtimes',
                 'node',
                 '--cookies',
                 './cookies.txt',
-                "--simulate"]);
-            var isLIVE = data.is_live;
-            var duration = data.duration;
-            var videoTitle = data.fulltitle;
-
+                "--simulate"]);*/
+            var isLIVE = YTDLPData.is_live;
+            var duration = YTDLPData.duration;
+            var videoTitle = YTDLPData.fulltitle;
+            var url = YTDLPData.original_url;
             //YTDL
             /*var data = await ytdl.getInfo(url, {
                 requestOptions: {
@@ -1156,7 +1149,7 @@ class discord_music {
                         //YTDL
                         //var file_name = videoTitle + "[" + data.videoDetails.videoId + "]" + ".webm";
                         //YTDLP
-                        var file_name = /*String(this.nowplaying + 1).padStart(3, '0') + "." +*/ videoTitle + "[" + data.display_id + "]";
+                        var file_name = /*String(this.nowplaying + 1).padStart(3, '0') + "." +*/ videoTitle + "[" + YTDLPData.display_id + "]";
                         file_name = file_name.replace(/\:|\/|\\|\||\"|\*|\<|\>|\?/g, "");
                         var YTTempUrl = this.format_local_absolute_url(path.join(music_temp_dir, "YTTemp/"))
                         var file_url = this.format_local_absolute_url(path.join(YTTempUrl, file_name + ".webm"));
@@ -1242,7 +1235,7 @@ class discord_music {
                             try {
                                 this.playNewCachedYTLocalFile(file_url, begin_t);
                             } catch (error) {
-                                this.play_YT_url(url, begin_t, true, true);
+                                this.play_YT_url(YTDLPData, begin_t, true, true);
                             }
                         }
 
@@ -1539,6 +1532,10 @@ class discord_music {
      */
     is_YTdlp_url(url) {
         return new Promise(async (resolve, reject) => {
+            if (!url.startsWith("http")) {
+                resolve(false);
+                return;//exit promise
+            }
             try {
                 var data = await ytDlpWrap.execPromise([
                     url,
@@ -1559,7 +1556,7 @@ class discord_music {
                 //console.log(error);
                 resolve(false);
             }
-            resolve(false);
+            resolve(false);//default return value
         });
     }
 

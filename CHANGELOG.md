@@ -1,5 +1,10 @@
 # change log
 
+
+## Mein メイド v1.8.7 Stable
+- update YTDLP
+- Optimized for YTDLP, ytdl is not maintained rn
+
 ## Mein メイド v1.8.6 Stable
 
 - change dep from `ascii-converter` to `charify`

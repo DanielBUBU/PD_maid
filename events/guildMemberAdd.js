@@ -1,10 +1,7 @@
 const {
     Client
 } = require('discord.js');
-var path = require('path');
-const {
-    APS = false
-} = require(path.join(process.cwd(), './config.json'));
+const { APS } = require('../library/config');
 const { commands } = require('../library/importCommand');
 const { discord_music } = require('../music_functions/music_func');
 

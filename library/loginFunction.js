@@ -9,9 +9,7 @@ const {
 } = require(path.join(process.cwd(), './library/importCommand'));
 
 const { Client, GatewayIntentBits, Partials } = require('discord.js');
-const {
-    token
-} = require(path.join(process.cwd(), './config.json'));
+const { loginBotClient } = require('./discordHelpers');
 
 
 function login_client(unavailableGuildIDs, processIndex) {
@@ -36,7 +34,7 @@ function login_client(unavailableGuildIDs, processIndex) {
     //login
     try {
         client = load_events(client, dmobj, cmdobj, unavailableGuildIDs);
-        client.login(token);
+        loginBotClient(client);
         return client;
     } catch (error) {
         console.log("Login failed, retrying");

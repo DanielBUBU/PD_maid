@@ -1,10 +1,8 @@
 const fs = require('fs');
-const { REST } = require('@discordjs/rest');
-const { Routes } = require('discord-api-types/v9');
-var path = require('path');
-const { clientId, guildId = [], token } = require(path.join(process.cwd(), '/config.json'));
-
-const { Client, GatewayIntentBits, Partials } = require('discord.js');
+const path = require('path');
+const { Routes } = require('discord.js');
+const { clientId, guildId } = require('./config');
+const { getRestClient, fetchBotGuildIds } = require('./discordHelpers');
 
 const commands = [];
 
@@ -12,42 +10,10 @@ const commandFiles = fs.readdirSync('./commands').filter(file => file.endsWith('
 for (const file of commandFiles) {
     commands.push(require(path.join(process.cwd(), `./commands/${file}`)).data.toJSON());
 }
-const rest = new REST({ version: '10' }).setToken(token);
-
-async function fetchGuildIDs() {
-
-    var client = new Client({
-        intents: [GatewayIntentBits.Guilds,
-        GatewayIntentBits.GuildMessages,
-        GatewayIntentBits.GuildMessageReactions,
-        GatewayIntentBits.GuildVoiceStates,
-        GatewayIntentBits.MessageContent
-        ],
-        partials: [Partials.Channel],
-
-        disableMentions: 'everyone',
-    });
-    await client.login(token);
-    console.log("fetching...");
-    var allGuildId = [];
-    var allGuild = await client.guilds.fetch()
-    allGuild.forEach(
-        element => {
-            allGuildId.push(element.id);
-        }
-    );
-    try {
-        client.destroy();
-    } catch (error) {
-
-    }
-    return allGuildId;
-
-}
-
 async function deployCommands() {
     console.log("Deploying commands...");
-    var IDs = await fetchGuildIDs();
+    const rest = getRestClient();
+    const IDs = await fetchBotGuildIds();
     IDs.forEach(element => {
 
         console.log('Deploying command to guild:' + element)

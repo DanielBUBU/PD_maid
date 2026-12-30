@@ -1,27 +1,21 @@
 console.log("Loading Configs...");
-const path = require('path');
-const port = Number(process.env.PORT) || 4000;
 const {
-    buildSlashCommandOnStartup = false,
-    clientId = undefined,
-    rpc = false,
-    guildId = [
-        []
-    ],
-    clear_console = true,
-    handleRequestFromJoinedGuild = true,
-    token,
-    webAwakeLock = false,
-    InternetUrl = "http://127.0.0.1:" + port
-} = require(path.join(process.cwd(), './config.json'));
-const {
-    deployCommands
-} = require('./library/deploy-commands');
+    port,
+    buildSlashCommandOnStartup,
+    clientId,
+    rpc,
+    guildId,
+    clear_console,
+    handleRequestFromJoinedGuild,
+    webAwakeLock,
+    InternetUrl,
+} = require('./library/config');
+const { deployCommands } = require('./library/deploy-commands');
+const { fetchBotGuildIds } = require('./library/discordHelpers');
 console.log("Loading packages...");
 const http = require('http');
 const child_process = require('child_process');
 
-const { Client, GatewayIntentBits, Partials } = require('discord.js');
 const express = require('express');
 const app = express();
 
@@ -92,39 +86,13 @@ async function rpc_login(params) {
 }
 
 async function fetchAndLogin(takenGuilds) {
-
-    var client = new Client({
-        intents: [GatewayIntentBits.Guilds,
-        GatewayIntentBits.GuildMessages,
-        GatewayIntentBits.GuildMessageReactions,
-        GatewayIntentBits.GuildVoiceStates,
-        GatewayIntentBits.MessageContent
-        ],
-        partials: [Partials.Channel],
-
-        disableMentions: 'everyone',
-    });
-    await client.login(token);
     console.log("fetching...");
-    var allGuildId = [];
-    var allGuild = await client.guilds.fetch()
-    allGuild.forEach(
-        element => {
-            if (!takenGuilds.includes(element.id)) {
-                allGuildId.push(element.id)
-            }
-        }
-    );
-    try {
-        client.destroy();
-    } catch (error) {
-
-    }
-
+    const fetchedIds = await fetchBotGuildIds();
+    const allGuildId = fetchedIds.filter((id) => !takenGuilds.includes(id));
 
     console.log("Fetched and login on:" + allGuildId);
 
-    var newProcess = createProcess(allGuildId, childs.length);
+    const newProcess = createProcess(allGuildId, childs.length);
     childs.push(newProcess);
 }
 
@@ -165,11 +133,6 @@ function createProcess(guilds, index) {
         childs[index] = createProcess(guilds, index);
     });
     return workerProcess;
-}
-
-function timerWorkload() {
-    console.clear();
-    return;
 }
 
 function addChildProxy(index) {
@@ -267,9 +230,7 @@ guildId.forEach((element, index) => {
     }
 });
 if (clear_console) {
-    setInterval(() => {
-        timerWorkload();
-    }, 3600000);
+    setInterval(console.clear, 3600000);
 }
 if (handleRequestFromJoinedGuild) {
     fetchAndLogin(usedGuildId);

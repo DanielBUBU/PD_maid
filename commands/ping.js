@@ -1,7 +1,7 @@
-const { SlashCommandBuilder } = require('@discordjs/builders');
 const { generateDependencyReport } = require('@discordjs/voice');
 
 const {
+    SlashCommandBuilder,
     EmbedBuilder,
 } = require('discord.js');
 

@@ -1,15 +1,11 @@
+const { DEFAULT_BOT_PRESENCE } = require('../library/config');
+
 module.exports = {
     name: 'clientReady',
     once: true,
     async execute(client) {
         console.log(`Ready! Logged in as ${client.user.tag}`);
         client.user.accentColor = 8132669;
-        client.user.setPresence({
-            activities: [{
-                name: 'cute,funny,and brutal',
-                type: 1,
-                url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
-            }]
-        });
+        client.user.setPresence(DEFAULT_BOT_PRESENCE);
     },
 };

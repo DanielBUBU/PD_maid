@@ -1,9 +1,7 @@
-const { SlashCommandBuilder } = require('@discordjs/builders');
-var path = require('path');
-const { authed_user_id } = require(path.join(process.cwd(), './config.json'));
 const {
-    EmbedBuilder, Message, InteractionType, MessageType, ChannelType,
+    SlashCommandBuilder, EmbedBuilder, Message, InteractionType, MessageType, ChannelType,
 } = require('discord.js');
+const { isAuthedUser, getActor } = require('../library/discordHelpers');
 
 const cliProgress = require('cli-progress');
 
@@ -24,33 +22,8 @@ module.exports = {
      * @param {*} argsStr 
      */
     async execute(client, args, argsStr) {
-        var notAuthed = true;
-        var notPassTag = "";
-        authed_user_id.forEach((protectedID) => {
-            //for messages
-            try {
-                if (protectedID == args.author.id) {
-                    notAuthed = false;
-                } else {
-                    notPassTag = args.author.tag;
-                }
-            } catch (error) {
-
-            }
-
-            //for interaction
-            try {
-                if (protectedID == args.user.id) {
-                    notAuthed = false;
-                } else {
-                    notPassTag = args.user.tag;
-                }
-            } catch (error) {
-
-            }
-        })
-        if (notAuthed || !argsStr) {
-            args.reply("You shall no pass:" + notPassTag)
+        if (!isAuthedUser(args) || !argsStr) {
+            args.reply("You shall no pass:" + (getActor(args)?.tag ?? ""));
             return;
         }
         args.reply("Deleting msg of <@" + argsStr[0] + ">")

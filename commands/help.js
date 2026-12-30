@@ -1,6 +1,5 @@
-const { SlashCommandBuilder } = require('@discordjs/builders');
-
 const {
+    SlashCommandBuilder,
     AttachmentBuilder,
     EmbedBuilder,
 } = require('discord.js');

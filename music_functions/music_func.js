@@ -62,16 +62,17 @@ const {
 //#endregion
 
 const {
-    YT_COOKIE = "",
-    music_temp_dir = "music_temp/",
-    authed_user_id = [],
-    download_chunk_size = 4194304,
-    clear_console = true,
-    YTCache = true,
-    show_queue_len = 5,
-    webAwakeLock = false,
-    OPUSDownload = false
-} = require(path.join(process.cwd(), '/config.json'));
+    YT_COOKIE,
+    music_temp_dir,
+    download_chunk_size,
+    clear_console,
+    YTCache,
+    show_queue_len,
+    webAwakeLock,
+    OPUSDownload,
+    DEFAULT_BOT_PRESENCE,
+} = require('../library/config');
+const { isAuthedUser } = require('../library/discordHelpers');
 
 var initPlayer = createAudioPlayer({
     behaviors: {
@@ -82,6 +83,8 @@ var initPlayer = createAudioPlayer({
 
 const MAX_WEB_CLIENT_BUFFER_BYTES = 1024 * 1024;
 const MAX_MESSAGE_EMBEDS_CHARS = 5800;
+const ALLOWED_AUDIO_EXTS = new Set(["mp3", "wav", "flac", "webm", "mp4", "mkv", "opus"]);
+const LOOP_MODE_LABELS = ["None", "🔂Single", "🔁Multiple"];
 
 /**
  * Unified Track class encapsulating metadata and track-level operations.
@@ -730,16 +733,14 @@ class discord_music {
 
 
         if (this.last_at_vc_channel) {
-            var sameGuildConnection = this.discordConnections.filter((e, ind, arr) => {
+            this.discordConnections.forEach((e) => {
                 //same guild and not same vc channel
                 if (e.joinConfig.guildId == this.last_at_vc_channel.guildId &&
                     (e.joinConfig.channelId != this.last_at_vc_channel.id || e.isDestroyed)) {
                     e.destroy(args);
-                    return true;
                 }
-                return false;
-            })
-            this.cleanConnectionArr(sameGuildConnection);
+            });
+            this.discordConnections = this.discordConnections.filter((e) => !e.isDestroyed);
             if (!this.discordConnections.find((e) => { return (e.joinConfig.channelId == this.last_at_vc_channel.id) })) {
                 this.discordConnections.push(new DiscordConnectionClass(args, this.player, this.last_at_vc_channel, this.last_interaction))
             }
@@ -773,15 +774,12 @@ class discord_music {
      * @returns {void}
      */
     connection_self_destruct(args) {
-        var targets = this.discordConnections.filter((e, index, array) => {
+        this.discordConnections.forEach((e) => {
             if (e.joinConfig.guildId == args.guildId) {
                 e.destroy(args);
-                return true;
             }
-            return false;
-        })
-        this.cleanConnectionArr(targets);
-
+        });
+        this.discordConnections = this.discordConnections.filter((e) => !e.isDestroyed);
         return;
     }
 
@@ -822,14 +820,7 @@ class discord_music {
     }
 
     clearAll(args) {
-
-        this.client.user.setPresence({
-            activities: [{
-                name: 'cute,funny,and brutal',
-                type: 1,
-                url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
-            }]
-        });
+        this.client.user.setPresence(DEFAULT_BOT_PRESENCE);
         try {
             this.player.stop();
         } catch (error) {
@@ -838,16 +829,6 @@ class discord_music {
         this.reset_music_parms();
         this.clear_status(true);
         this.send_control_panel(args);
-    }
-
-    /**
-     * 
-     * @param {DiscordConnectionClass[]} filteredEle 
-     * @returns 
-     */
-    cleanConnectionArr(filteredEle) {
-        filteredEle.forEach(f => this.discordConnections.splice(this.discordConnections.findIndex((e) => { return e.isDestroyed }), 1));
-        return
     }
 
     //#endregion
@@ -988,23 +969,7 @@ class discord_music {
 
 
             );
-        let loop_mode_str = null;
-
-        switch (this.isloop) {
-            case 1:
-                loop_mode_str = "🔂Single"
-                break;
-            case 0:
-                loop_mode_str = "None"
-                break;
-            case 2:
-                loop_mode_str = "🔁Multiple"
-                break;
-
-            default:
-                loop_mode_str = "Unknown"
-                break;
-        }
+        const loop_mode_str = LOOP_MODE_LABELS[this.isloop] || "Unknown";
 
 
         var queue_str = "None";
@@ -1262,7 +1227,7 @@ class discord_music {
                 this.queue.push(Track.fromGDrive(gdUrl, GD_ID, gdMeta));
                 interaction.channel.send('adding GD link to list' + `\`\`\`${gdUrl}\`\`\``);
             } else if ((await this.is_local_url_availabe(inp_url)) &&
-                this.urlFilterByFileName(authed_user_id, interaction.user.id).length != 0) {
+                isAuthedUser(interaction)) {
                 this.fetch_cache_files(this.format_local_absolute_url(inp_url), true);
                 interaction.channel.send('adding local link to list');
             } else if (this.urlFilterByFileName(this.cached_file, inp_url).length != 0) {
@@ -1388,47 +1353,25 @@ class discord_music {
                             }, cliProgress.Presets.shades_grey);
                             bar1.start(100, 0);
 
-                            var ytdlpOptions = [
+                            const baseYtDlpOptions = [
                                 url,
                                 '--js-runtimes',
                                 'node',
                                 '--cookies',
                                 './cookies.txt',
-                                '--recode-video',
-                                'webm',
-                                //'--embed-thumbnail',
                                 '-f',
                                 'bestaudio[acodec=opus]/bestaudio[ext=aac]/bestaudio/best',
-                                '-o',
-                                file_url,
                             ];
-                            if (OPUSDownload) {
-                                ytdlpOptions = [
-                                    url,
-                                    '--js-runtimes',
-                                    'node',
-                                    '--cookies',
-                                    './cookies.txt',
-                                    '--recode-video',
-                                    'opus',
-                                    '--embed-thumbnail',
-                                    '-f',
-                                    'bestaudio[acodec=opus]/bestaudio[ext=aac]/bestaudio/best',
-                                    '-o',
-                                    fileUrlWithoutFormat
-                                ];
-                            }
+                            const ytdlpOptions = OPUSDownload
+                                ? [...baseYtDlpOptions, '--recode-video', 'opus', '--embed-thumbnail', '-o', fileUrlWithoutFormat]
+                                : [...baseYtDlpOptions, '--recode-video', 'webm', '-o', file_url];
                             var ytDlpEventEmitter = ytDlpWrap
                                 .exec(ytdlpOptions)
                                 .on('progress', (progress) => {
                                     bar1.update(progress.percent);
                                     bar1.updateETA(progress.eta)
-                                    //console.log(progress.percent, progress.totalSize, progress.currentSpeed, progress.eta)
-                                }
-
-                                )
+                                })
                                 .on('ytDlpEvent', (eventType, eventData) => {
-                                    //    console.log(eventType, eventData)
                                 })
                                 .on('error', (error) => {
                                     bar1.stop();
@@ -1437,8 +1380,8 @@ class discord_music {
                                 }).on('close', () => {
                                     bar1.stop();
                                     try {
-                                        this.playNewCachedYTLocalFile(file_url, begin_t);
-                                        if (!this.cached_file.find(funcUrl => funcUrl == file_url)) {
+                                        this.play_local_stream(file_url, begin_t);
+                                        if (!this.cached_file.includes(file_url)) {
                                             this.cached_file.push(file_url);
                                         }
                                     } catch (error) {
@@ -1449,21 +1392,18 @@ class discord_music {
 
                         } else {
                             try {
-                                this.playNewCachedYTLocalFile(file_url, begin_t);
+                                this.play_local_stream(file_url, begin_t);
                             } catch (error) {
                                 this.play_YT_url(track, begin_t, true, true);
                             }
                         }
 
                     } else {
-                        //ytdl
                         var audio_stream = ytdl(url, {
                             filter: "audioonly",
-                            //liveBuffer: 2000,
                             highWaterMark: 16384,
                             dlChunkSize: 65536,
                             quality: 'highestaudio',
-                            //begin: BT,
                             requestOptions: {
                                 headers: {
                                     cookie: YT_COOKIE,
@@ -1478,23 +1418,6 @@ class discord_music {
             console.log("[Skipping]Can't play YT URL")
             console.log(error);
             this.next_song(true, this.popQueue());
-        }
-    }
-
-    playNewCachedYTLocalFile(file_url, begin_t) {
-        try {
-            if (begin_t) {
-                this.play_local_stream(file_url, begin_t);
-            } else {
-                this.play_local_stream(file_url);
-            }
-
-        } catch (error) {
-            try {
-                this.play_local_stream(file_url, begin_t);
-            } catch (error2) {
-                throw error + error2
-            }
         }
     }
 
@@ -1711,24 +1634,6 @@ class discord_music {
 
     /**
      * 
-     * @param {Object|String} trackOrUrl 
-     * @returns {Promise<Boolean>}
-     */
-    async is_YT_live_url(trackOrUrl) {
-        const track = this.normalizeTrack(trackOrUrl);
-        if (!track || track.source !== 'ytdlp') {
-            return false;
-        }
-        // Non-live cached tracks do not need yt-dlp re-check; live tracks always re-check (TTL = 0)
-        if (track.hydrated && !track.isLive) {
-            return false;
-        }
-        const alive = await this.refreshYtDlpTrack(track);
-        return alive && Boolean(track.isLive);
-    }
-
-    /**
-     * 
      * @param {String} url 
      * @returns {Promise<Object|Boolean>}
      */
@@ -1779,25 +1684,12 @@ class discord_music {
 
     /**
      * 
-     * @param {String} url 
-     * @returns {Promise<Boolean>}
-     */
-    async is_GD_url(url = "") {
-        return Boolean(await this.fetchGdMeta(url));
-    }
-
-    /**
-     * 
      * @param {String} str 
      * @returns {Boolean}
      */
     is_file_type_avaliable(str) {
-        var type = str.split(".").pop()
-        var searched_fromat = this.urlFilterByFileName(["mp3", "wav", "flac", "webm", "mp4", "mkv", "opus"], type);
-        if (searched_fromat.length != 0) {
-            return true;
-        }
-        return false;
+        const ext = str?.split(".").pop()?.toLowerCase();
+        return Boolean(ext && ALLOWED_AUDIO_EXTS.has(ext));
     }
 
     /**
@@ -1870,7 +1762,7 @@ class discord_music {
             if (!err && stats.isFile() && this.is_file_type_avaliable(file_full_path)) {
                 //if file not in cache and absolute url not in the list
                 if (this.urlFilterByFileName(this.cached_file, file_full_path).length == 0 &&
-                    this.remove_item_in_array(this.cached_file, file_full_path).length == this.cached_file.length) {
+                    !this.cached_file.includes(file_full_path)) {
                     //console.log("file fetched:", file_full_path);
                     this.cached_file.push(this.format_local_absolute_url(file_full_path));
                 }
@@ -2095,9 +1987,10 @@ class discord_music {
             return { content: 'No song in playing', embeds: [], components: [] };
         }
 
+        const pageSize = Math.min(Math.max(Number(show_queue_len) || 5, 1), 9);
         const startBase = this.nowplaying + 1;
         const upcomingCount = Math.max(0, this.queue.length - startBase);
-        const totalPages = Math.max(1, Math.ceil(upcomingCount / show_queue_len));
+        const totalPages = Math.max(1, Math.ceil(upcomingCount / pageSize));
         const safePage = Math.min(Math.max(0, Number.isFinite(page) ? page : 0), totalPages - 1);
         const footerText = upcomingCount > 0
             ? `Queue: ${this.queue.length} songs | Upcoming: ${upcomingCount} | Page ${safePage + 1}/${totalPages}`
@@ -2112,8 +2005,8 @@ class discord_music {
         const embeds = [npEmbed];
         let totalChars = npEmbed.length;
 
-        const sliceStart = startBase + safePage * show_queue_len;
-        const sliceEnd = Math.min(this.queue.length, sliceStart + show_queue_len);
+        const sliceStart = startBase + safePage * pageSize;
+        const sliceEnd = Math.min(this.queue.length, sliceStart + pageSize);
         for (let i = sliceStart; i < sliceEnd; i++) {
             const track = this.normalizeTrack(this.queue[i]);
             if (!track) continue;
@@ -2143,17 +2036,8 @@ class discord_music {
     }
 
     async changeLoopMode(args) {
-
-        if (this.isloop === 2) {
-            this.isloop = 0;
-            args.channel.send({ content: 'Set loop to false' });
-        } else if (this.isloop === 0) {
-            this.isloop = 1;
-            args.channel.send({ content: 'Set loop to single' });
-        } else {
-            this.isloop = 2;
-            args.channel.send({ content: 'Set loop to multiple' });
-        }
+        this.isloop = (this.isloop + 1) % LOOP_MODE_LABELS.length;
+        args.channel.send({ content: `Set loop to ${LOOP_MODE_LABELS[this.isloop]}` });
         this.send_control_panel(args);
     }
 

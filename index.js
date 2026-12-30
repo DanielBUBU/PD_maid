@@ -1,6 +1,6 @@
 console.log("Loading Configs...");
-var path = require('path');
-const port = process.env.PORT || 4000;
+const path = require('path');
+const port = Number(process.env.PORT) || 4000;
 const {
     buildSlashCommandOnStartup = false,
     clientId = undefined,
@@ -14,19 +14,16 @@ const {
     webAwakeLock = false,
     InternetUrl = "http://127.0.0.1:" + port
 } = require(path.join(process.cwd(), './config.json'));
-const DEFAULT_CAPACITY = 256;
 const {
     deployCommands
 } = require('./library/deploy-commands');
 console.log("Loading packages...");
-var request = require('request');
+const http = require('http');
 const child_process = require('child_process');
 
 const { Client, GatewayIntentBits, Partials } = require('discord.js');
 const express = require('express');
-const { Transform, Stream } = require('stream');
-const { error } = require('console');
-const app = express()
+const app = express();
 
 
 if (webAwakeLock) {
@@ -147,7 +144,9 @@ var childs = [];
 var childsServerUrl = [];
 
 function createProcess(guilds, index) {
-    addChildProxy(childs.length);
+    if (childsServerUrl[index] === undefined) {
+        addChildProxy(index);
+    }
     var workerProcess = child_process.fork('./library/login.js', [JSON.stringify(guilds), index]);
     //workerProcess.stdout.on('data', function(data) { console.log(index + ')stdout: ' + data); });
     //workerProcess.stderr.on('data', function(data) { console.log(index + ')stderr: ' + data); });    
@@ -174,53 +173,89 @@ function timerWorkload() {
 }
 
 function addChildProxy(index) {
-    const childPort = process.env.PORT + index + 1 || 4000 + index + 1;
-    var childUrl = "http://127.0.0.1:" + childPort + "/0.hls";
-    childsServerUrl.push(childUrl);
-    var childMsgHandler = async (req, res) => {
-        var passSocket;
-        res.set({
-        })
-        var passreq = await request(childsServerUrl[index]).on("error", (error) => {
-            console.log("proxyRequestErr:" + error);
-            res.end()
-        }).on("disconnect", () => {
-            try {
-                passSocket.end()
-            } catch (error) {
+    const childPort = port + index + 1;
+    const childUrl = `http://127.0.0.1:${childPort}/0.hls`;
+    childsServerUrl[index] = childUrl;
 
-            }
-            console.log(index + ")web Client disconnected(complete) from parent")
-        }).on("socket", (src) => passSocket = src).pipe(res);
-        res.on('error', () => {
-            try {
-                passSocket.end()
-            } catch (error) {
+    const childMsgHandler = (req, res) => {
+        if (req.method === 'HEAD') {
+            res.status(200).end();
+            return;
+        }
 
+        const targetUrl = childsServerUrl[index];
+        let upstreamRes = null;
+        let cleaned = false;
+
+        const proxyReq = http.get(targetUrl, (proxyRes) => {
+            upstreamRes = proxyRes;
+            if (res.destroyed || res.writableEnded) {
+                proxyRes.destroy();
+                return;
             }
-            console.log(index + ")web Client disconnected(error) from parent")
+            const forwardHeaders = { ...proxyRes.headers };
+            delete forwardHeaders['transfer-encoding'];
+            delete forwardHeaders['connection'];
+            delete forwardHeaders['keep-alive'];
+
+            res.writeHead(proxyRes.statusCode || 200, {
+                ...forwardHeaders,
+                'Cache-Control': 'no-cache',
+            });
+            res.flushHeaders();
+            proxyRes.pipe(res);
+
+            proxyRes.once('error', (err) => {
+                console.log(`${index})proxyResponseErr:${err.message}`);
+                if (!res.writableEnded) {
+                    res.end();
+                }
+            });
+            proxyRes.once('end', () => {
+                console.log(`${index})web Client disconnected(complete) from parent`);
+                if (!res.writableEnded) {
+                    res.end();
+                }
+            });
         });
-        res.on('close', () => {
-            try {
-                passSocket.end()
-            } catch (error) {
 
+        proxyReq.once('error', (err) => {
+            if (cleaned) return;
+            console.log(`proxyRequestErr:${err.message}`);
+            if (!res.headersSent) {
+                res.status(502).end('Stream unavailable');
+            } else if (!res.writableEnded) {
+                res.end();
             }
-            console.log(index + ")web Client disconnected from parent")
         });
-    }
-    var hlsPath = '/' + index + ".hls";
-    app.use(hlsPath, childMsgHandler);
-    var childM3uHandler = async (req, res) => {
-        res.set({ 'Content-Type': 'application/force-download', 'Content-disposition': 'attachment; filename=file.m3u' })
+
+        const cleanup = (reason) => {
+            if (cleaned) return;
+            cleaned = true;
+            proxyReq.destroy();
+            if (upstreamRes) {
+                upstreamRes.destroy();
+            }
+            console.log(`${index})web Client disconnected(${reason}) from parent`);
+        };
+
+        res.once('error', () => cleanup('error'));
+        res.once('close', () => cleanup('close'));
+    };
+
+    const hlsPath = `/${index}.hls`;
+    app.get(hlsPath, childMsgHandler);
+
+    const childM3uHandler = (req, res) => {
+        res.set({ 'Content-Type': 'application/force-download', 'Content-disposition': 'attachment; filename=file.m3u' });
         res.end(
             "#EXTM3U\n\n" +
             "#EXTINF:PD_Maid" + index + " - InternetRadio\n" +
             InternetUrl + hlsPath
         );
-    }
-    var m3uPath = '/' + index + ".m3u";
-    app.use(m3uPath, childM3uHandler);
+    };
+    const m3uPath = `/${index}.m3u`;
+    app.get(m3uPath, childM3uHandler);
 }
 
 guildId.forEach((element, index) => {

@@ -80,70 +80,7 @@ var initPlayer = createAudioPlayer({
     },
 });
 
-const { Transform, setDefaultHighWaterMark } = require('stream');
-
-const DEFAULT_CAPACITY = 5;
-
-class BufferingTransform extends Transform {
-    capacity;
-    delay;
-    pending;
-    pipes;
-    constructor(options = {}) {
-        super(options);
-
-        this.capacity = options.capacity || DEFAULT_CAPACITY;
-        this.delay = options.delay || 25
-        this.pending = [];
-        this.pipes = 0;
-        return;
-    }
-
-    get atCapacity() {
-        return this.pending.length >= this.capacity;
-    }
-
-    _transform(chunk, encoding, cb) {
-
-        this.pending.push([chunk, encoding]);
-
-        if (this.atCapacity) {
-            if (this.pipes > 0) {
-                //console.log(this.pending.length)
-                this.push(...this.pending.shift());
-            } else {
-                this.pending = [];
-            }
-        }
-        if (cb != undefined) {
-            cb();
-        }
-    }
-
-    _flush(cb) {
-        console.log("flush")
-
-        while (this.pending.length > 0) {
-            if (this.pipes > 0) {
-                this.push(...this.pending.shift());
-            } else {
-                this.pending = [];
-            }
-        }
-
-        if (cb != undefined) {
-            cb();
-        }
-    }
-
-    _write(chunk, encoding, callback) {
-        this.push(chunk);
-        setTimeout(callback, this.delay);
-    }
-    _final() {
-        this.push(null)
-    }
-}
+const MAX_WEB_CLIENT_BUFFER_BYTES = 1024 * 1024;
 
 
 class DiscordConnectionClass {
@@ -304,7 +241,10 @@ class discord_music {
     handling_chunk = false;
     cached_file = [];
     webListenerSuccessFlag = false;
-    webAudioStream = new BufferingTransform();
+    /**
+     * @type {Set<import('http').ServerResponse>}
+     */
+    webClients = new Set();
     port
 
     /**
@@ -322,26 +262,34 @@ class discord_music {
      */
     constructor(client, processIndex) {
         if (webAwakeLock) {
-            this.port = process.env.PORT + processIndex + 1 || 4000 + processIndex + 1;
+            const basePort = Number(process.env.PORT) || 4000;
+            this.port = basePort + processIndex + 1;
 
             this.expressApp.get('/0.hls', (req, res) => {
+                if (req.method === 'HEAD') {
+                    res.status(200).end();
+                    return;
+                }
                 res.writeHead(200, {
-                    //'Content-Type': 'audio/ogg',
-                    //"Content-Length": "*",
+                    'Cache-Control': 'no-cache',
+                    'Connection': 'keep-alive',
                 });
+                res.flushHeaders();
 
-                res.on('error', () => {
-                    this.webAudioStream.pipes--;
-                    console.log(processIndex + ")web Client disconnected(error)")
-                });
-                res.on('close', () => {
-                    this.webAudioStream.pipes--;
-                    console.log(processIndex + ")web Client disconnected")
-                });
-                this.webAudioStream.pipe(res);
-                this.webAudioStream.pipes++;
-                console.log(processIndex + ")web Client connected");
-            })
+                this.webClients.add(res);
+                console.log(`${processIndex})web Client connected (active: ${this.webClients.size})`);
+
+                let cleaned = false;
+                const cleanup = (reason) => {
+                    if (cleaned) return;
+                    cleaned = true;
+                    this.webClients.delete(res);
+                    console.log(`${processIndex})web Client disconnected(${reason}) (active: ${this.webClients.size})`);
+                };
+
+                res.once('error', () => cleanup('error'));
+                res.once('close', () => cleanup('close'));
+            });
             while (!this.webListenerSuccessFlag && this.port <= 65535) {
                 try {
                     this.expressApp.listen(this.port, () => {
@@ -378,6 +326,30 @@ class discord_music {
     //update last interaction/message channel
     set_last_at_channel(channel) {
         this.last_at_channel = channel;
+    }
+
+    /**
+     * Broadcast an audio chunk to all connected HTTP listeners safely.
+     * @param {Buffer} chunk
+     */
+    broadcastWebAudio(chunk) {
+        if (this.webClients.size === 0) {
+            return;
+        }
+        for (const clientRes of this.webClients) {
+            if (clientRes.writableEnded || clientRes.destroyed) {
+                this.webClients.delete(clientRes);
+                continue;
+            }
+            if (clientRes.writableLength > MAX_WEB_CLIENT_BUFFER_BYTES) {
+                continue;
+            }
+            try {
+                clientRes.write(chunk);
+            } catch (error) {
+                this.webClients.delete(clientRes);
+            }
+        }
     }
 
     //#endregion
@@ -1804,12 +1776,11 @@ class discord_music {
             //pass data to http server
             if (webAwakeLock) {
                 streamOpt.on("data", (chunk) => {
-                    //console.log(chunk.length)
-                    this.webAudioStream._transform(chunk);
-                })
+                    this.broadcastWebAudio(chunk);
+                });
                 streamOpt.on("end", () => {
-                    console.log("streamEnd")
-                })
+                    console.log("streamEnd");
+                });
             }
             audio_resauce = createAudioResource(
                 streamOpt, { inputType: StreamType.Arbitrary, silencePaddingFrames: 10 }

@@ -57,7 +57,7 @@ module.exports = {
             if (trapChannels.find((element) => element == message.channelId)) {
                 try {
                     message.channel.send(`${message.author.tag} in #${message.channel.name} triggered an msg Command.`);
-                    message.guild.members.ban(message.author, { reason: "Spam message:"+message.content, deleteMessageSeconds: 600 });
+                    await message.guild.members.ban(message.author, { reason: "Spam message:" + message.content, deleteMessageSeconds: 600 });
                 } catch (error) {
                     console.log(error);
                 }

@@ -19,7 +19,7 @@ module.exports = {
                 .setColor('#7C183D')
                 .setTitle(`PONG!!\nDelay :【${networkLatency}】ms\nAPI Delay【${apiLatency}】ms `)
             setTimeout(() => {
-                args.channel.send({ embeds: [exampleEmbed1], ephemeral: true })
+                args.channel.send({ embeds: [exampleEmbed1] })
             }, 2000)
 
 

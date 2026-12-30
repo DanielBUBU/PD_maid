@@ -12,7 +12,7 @@ const commandFiles = fs.readdirSync('./commands').filter(file => file.endsWith('
 for (const file of commandFiles) {
     commands.push(require(path.join(process.cwd(), `./commands/${file}`)).data.toJSON());
 }
-const rest = new REST({ version: '9' }).setToken(token);
+const rest = new REST({ version: '10' }).setToken(token);
 
 async function fetchGuildIDs() {
 

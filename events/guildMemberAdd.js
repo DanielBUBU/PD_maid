@@ -26,7 +26,7 @@ module.exports = {
         console.log(`${addedMember.user.tag} joined`);
         if (APS && addedMember.user.bot) {
             try {
-                addedMember.kick("Don't get close to my master");
+                await addedMember.kick("Don't get close to my master");
                 console.log(`${addedMember.user.tag} kicked`);
             } catch (error) {
                 console.log(error);

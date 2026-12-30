@@ -255,7 +255,7 @@ class DiscordConnectionClass {
             try {
                 this.subscribe.unsubscribe();
                 this.subscribe = undefined;
-                this.connection.subscribe(player);
+                this.subscribe = this.connection.subscribe(player);
             } catch (error) {
 
             }
@@ -865,11 +865,13 @@ class discord_music {
                     fluentffmpeg.ffprobe(sendURL, function (err, probeData) {
                         if (err) {
                             resolve();
+                            return;
                         }
                         video_sec = probeData.format.duration % 60;
                         time_str = (probeData.format.duration - video_sec) / 60 + ":" +
                             parseInt(video_sec).toString();
                         resolve();
+                        return;
                     })
                 })
             }
@@ -1041,7 +1043,7 @@ class discord_music {
                 inp_url = "https://drive.google.com/file/d/" + GD_ID;
                 await this.queue.push(inp_url);
                 interaction.channel.send('adding GD link to list' + `\`\`\`${inp_url}\`\`\``)
-            } else if ((await this.is_local_url_avaliabe(inp_url)) &&
+            } else if ((await this.is_local_url_availabe(inp_url)) &&
                 this.urlFilterByFileName(authed_user_id, interaction.user.id).length != 0) {
                 this.fetch_cache_files(this.format_local_absolute_url(inp_url), true)
                 interaction.channel.send('adding local link to list')
@@ -1159,7 +1161,7 @@ class discord_music {
                         var fileUrlWithoutFormat = this.format_local_absolute_url(path.join(YTTempUrl, file_name));
 
                         this.fileUrlCreateIfNotExist(YTTempUrl);
-                        if (fileDead || !this.is_local_url_avaliabe(file_url)) {
+                        if (fileDead || !this.is_local_url_availabe(file_url)) {
                             console.log("Downloading:" + file_name)
                             try {
                                 this.last_at_channel.send("Downloading YT video:" + videoTitle);
@@ -1403,7 +1405,7 @@ class discord_music {
     play_local_stream(res, begin_t) {
         console.log("tring to play local url:", res);
         try {
-            if (!this.is_local_url_avaliabe(res)) {
+            if (!this.is_local_url_availabe(res)) {
                 throw "File is dead";
             }
             this.playAudioResauce(this.wrapStreamToResauce(fs.createReadStream(res), begin_t));
@@ -1419,7 +1421,6 @@ class discord_music {
             this.processing_next_song = false;
         } catch (error) {
             console.log("PSP_ERR" + error);
-            this.playAudioResauce(audioResauce);
         }
         return;
     }
@@ -1515,8 +1516,8 @@ class discord_music {
                                 cookie: YT_COOKIE,
                             },
                         },
-                    });*/
-                    resolve(data.videoDetails.liveBroadcastDetails && data.videoDetails.liveBroadcastDetails.isLiveNow);
+                    });
+                    resolve(data.videoDetails.liveBroadcastDetails && data.videoDetails.liveBroadcastDetails.isLiveNow);*/
                 }
             } catch (error) {
                 reject("is_YT_live_urlREJECT" + error);
@@ -1595,7 +1596,7 @@ class discord_music {
      * @param {String} url 
      * @returns {Boolean}
      */
-    is_local_url_avaliabe(url) {
+    is_local_url_availabe(url) {
         try {
             fs.statSync(url);
             return true;
@@ -1741,27 +1742,7 @@ class discord_music {
      * @returns {String}
      */
     format_local_absolute_url(url) {
-
-        url = path.resolve(url);
-
-        var url_element = url.split(":");
-        if (url_element.length > 1) {
-            url_element[0] = url_element[0].toLowerCase();
-            url = url_element.shift();
-            url_element.forEach(element => {
-                url = url + ":" + element;
-            });
-        } else {
-            url = url_element.shift();
-        }
-
-
-        url_element = url.split("\\");
-        url = url_element.shift();
-        url_element.forEach(element => {
-            url = url + "/" + element;
-        });
-        return url;
+        return path.resolve(url).replace(/\\/g, '/').replace(/^[A-Z]:/, (m) => m.toLowerCase());
     }
 
     /**

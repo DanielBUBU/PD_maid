@@ -86,7 +86,8 @@ module.exports = {
         else if (interaction.isButton()) {
 
             dmobj.set_last_at_channel(interaction.channel);
-            switch (interaction.customId) {
+            const [action, pageStr] = interaction.customId.split(':');
+            switch (action) {
                 case 'loop':
                     {
                         dmobj.changeLoopMode(interaction);
@@ -131,6 +132,17 @@ module.exports = {
                 case 'queue':
                     {
                         dmobj.showQueueHandler(interaction);
+                        return
+                    }
+                case 'queue_page':
+                    {
+                        dmobj.showQueueHandler(interaction, Number(pageStr));
+                        return
+                    }
+                case 'queue_close':
+                    {
+                        interaction.deferUpdate().catch(() => {});
+                        interaction.message?.delete().catch(() => {});
                         return
                     }
                 case 'cache_list':

@@ -3,7 +3,6 @@
 const YTDlpWrapType = require('yt-dlp-wrap-plus').default;
 const os = require("os");
 
-const express = require('express');
 /**
  * @type {YTDlpWrapType}
  */
@@ -37,7 +36,6 @@ const {
 var path = require('path');
 const fs = require('fs');
 const https = require('https');
-const { Transform } = require('stream');
 const cliProgress = require('cli-progress');
 var Meta = require('html-metadata-parser');
 const ytdl = require("@distube/ytdl-core");
@@ -76,6 +74,7 @@ const {
 } = require('../library/config');
 const { isAuthedUser } = require('../library/discordHelpers');
 const { createTrackCoverFile } = require('../library/coverHelper');
+const { WebStreamBroadcaster, HIGH_QUALITY_AUDIO_OPTS } = require('../library/webStreamBroadcaster');
 
 var initPlayer = createAudioPlayer({
     behaviors: {
@@ -84,40 +83,21 @@ var initPlayer = createAudioPlayer({
     },
 });
 
-const MAX_WEB_CLIENT_BUFFER_BYTES = 1024 * 1024;
-const MPEGTS_PACKET_SIZE = 188;
-const MPEGTS_PCR_WRAP_SECONDS = 8589934592 / 90000; // 2^33 / 90kHz (~26.5h)
-const MPEGTS_MUX_DELAY_SECONDS = 1.4;
 const MAX_MESSAGE_EMBEDS_CHARS = 5800;
 const ALLOWED_AUDIO_EXTS = new Set(["mp3", "wav", "flac", "webm", "mp4", "mkv", "opus"]);
 const LOOP_MODE_LABELS = ["None", "🔂Single", "🔁Multiple"];
+const YTDLP_BASE_ARGS = ['--js-runtimes', 'node', '--cookies', './cookies.txt'];
+const YTDLP_AUDIO_FORMAT_ARGS = ['-f', 'bestaudio[acodec=opus]/bestaudio[ext=aac]/bestaudio/best'];
 
 /**
- * Scan 188-byte aligned MPEG-TS packets and return the highest PCR timestamp in seconds (-1 if none).
- * @param {Buffer} buf
- * @returns {number}
+ * Unified track source enum used for both branching and display labeling.
  */
-function scanMaxMpegTsPcrSeconds(buf) {
-    let maxPcr = -1;
-    for (let i = 0; i + MPEGTS_PACKET_SIZE <= buf.length; i += MPEGTS_PACKET_SIZE) {
-        if (buf[i] !== 0x47) continue;
-        const afc = (buf[i + 3] >> 4) & 0x03;
-        if (afc === 2 || afc === 3) {
-            const afLen = buf[i + 4];
-            if (afLen >= 7 && (buf[i + 5] & 0x10)) {
-                const pcrBase =
-                    (buf[i + 6] * 33554432) +
-                    ((buf[i + 7] << 17) >>> 0) +
-                    ((buf[i + 8] << 9) >>> 0) +
-                    ((buf[i + 9] << 1) >>> 0) +
-                    (buf[i + 10] >>> 7);
-                const sec = pcrBase / 90000;
-                if (sec > maxPcr) maxPcr = sec;
-            }
-        }
-    }
-    return maxPcr;
-}
+const TRACK_SOURCE_LABELS = Object.freeze({
+    YTDLP: 'YTDLP',
+    LIVE: 'LIVE',
+    GDRIVE: 'GDrive',
+    LOCAL: 'Local',
+});
 
 /**
  * Unified Track class encapsulating metadata and track-level operations.
@@ -125,7 +105,7 @@ function scanMaxMpegTsPcrSeconds(buf) {
  */
 class Track {
     url = '';
-    source = 'local'; // 'ytdlp' | 'gdrive' | 'local'
+    source = TRACK_SOURCE_LABELS.LOCAL;
     title = '';
     displayId = null;
     duration = null;
@@ -170,7 +150,7 @@ class Track {
 
         return new Track({
             url,
-            source: 'ytdlp',
+            source: TRACK_SOURCE_LABELS.YTDLP,
             title: rawTitle || url,
             displayId,
             duration,
@@ -189,9 +169,9 @@ class Track {
     static fromLocal(normalizedPath) {
         return new Track({
             url: normalizedPath,
-            source: 'local',
+            source: TRACK_SOURCE_LABELS.LOCAL,
             title: normalizedPath.split('/').pop() || normalizedPath,
-            uploader: 'Local',
+            uploader: TRACK_SOURCE_LABELS.LOCAL,
         });
     }
 
@@ -207,13 +187,35 @@ class Track {
         const uploader = metaResult?.og?.site_name || 'Google Drive';
         return new Track({
             url: gdUrl,
-            source: 'gdrive',
+            source: TRACK_SOURCE_LABELS.GDRIVE,
             gdId,
             title: String(title),
             displayId: gdId,
             uploader: String(uploader),
             hydrated: Boolean(metaResult),
         });
+    }
+
+    /**
+     * Get human-readable source tag for radio / VLC display.
+     * @returns {string}
+     */
+    getSourceLabel() {
+        if (this.source === TRACK_SOURCE_LABELS.YTDLP && this.isLive) {
+            return TRACK_SOURCE_LABELS.LIVE;
+        }
+        return this.source || 'Unknown';
+    }
+
+    /**
+     * Format track title for VLC / Web Radio display: "[來源類型]標題 - 作者".
+     * @returns {string}
+     */
+    getDisplayTitle() {
+        const label = this.getSourceLabel();
+        const title = this.title || this.url || 'Unknown';
+        const author = this.uploader || 'Unknown';
+        return `[${label}]${title} - ${author}`;
     }
 
     /**
@@ -497,19 +499,11 @@ class discord_music {
     is_sending_panel = false;
     handling_chunk = false;
     cached_file = [];
-    webListenerSuccessFlag = false;
     /**
-     * @type {Set<import('http').ServerResponse>}
+     * @type {WebStreamBroadcaster|null}
      */
-    webClients = new Set();
-    webStreamMaxPcrSec = 0;
-    webStreamLastPacketMs = 0;
-    port
-
-    /**
-     * @type {Express.Application}
-     */
-    expressApp = express();
+    webBroadcaster = null;
+    port;
     //#endregion
 
     //#region constructor & set functions
@@ -521,50 +515,11 @@ class discord_music {
      */
     constructor(client, processIndex) {
         if (webAwakeLock) {
-            const basePort = Number(process.env.PORT) || 4000;
-            this.port = basePort + processIndex + 1;
-
-            this.expressApp.get('/0.hls', (req, res) => {
-                if (req.method === 'HEAD') {
-                    res.status(200).end();
-                    return;
-                }
-                res.writeHead(200, {
-                    'Cache-Control': 'no-cache',
-                    'Connection': 'keep-alive',
-                });
-                res.flushHeaders();
-
-                this.webClients.add(res);
-                console.log(`${processIndex})web Client connected (active: ${this.webClients.size})`);
-
-                let cleaned = false;
-                const cleanup = (reason) => {
-                    if (cleaned) return;
-                    cleaned = true;
-                    this.webClients.delete(res);
-                    console.log(`${processIndex})web Client disconnected(${reason}) (active: ${this.webClients.size})`);
-                };
-
-                res.once('error', () => cleanup('error'));
-                res.once('close', () => cleanup('close'));
+            this.webBroadcaster = new WebStreamBroadcaster({
+                processIndex,
+                defaultCoverImage,
             });
-            while (!this.webListenerSuccessFlag && this.port <= 65535) {
-                try {
-                    this.expressApp.listen(this.port, () => {
-                        this.port--;
-                        console.log(`ChildProcess ${processIndex} listening on port ${this.port}`);
-                        process.send({ Port: this.port });
-                    }).on('connection', function (socket) {
-                        socket.setTimeout(300 * 1000);
-                        // 300 second(5mins) timeout. Change this as you see fit.
-                    });
-                    this.webListenerSuccessFlag = true;
-                } catch (error) {
-                    console.log(error);
-                }
-                this.port++;
-            }
+            this.port = this.webBroadcaster.port;
         }
 
         this.set_client(client);
@@ -585,53 +540,6 @@ class discord_music {
     //update last interaction/message channel
     set_last_at_channel(channel) {
         this.last_at_channel = channel;
-    }
-
-    /**
-     * Compute monotonic MPEG-TS -output_ts_offset so consecutive songs keep advancing PCR smoothly
-     * for connected VLC clients without triggering pts_delay inflation or buffering stalls.
-     * @returns {number}
-     */
-    getNextWebStreamTsOffset() {
-        if (this.webClients.size === 0 || this.webStreamMaxPcrSec <= 0) {
-            this.webStreamMaxPcrSec = 0;
-            this.webStreamLastPacketMs = 0;
-            return 0;
-        }
-        const idleSec = this.webStreamLastPacketMs > 0
-            ? Math.max(0, (Date.now() - this.webStreamLastPacketMs) / 1000)
-            : 0;
-        const targetPcr = this.webStreamMaxPcrSec + Math.max(0.05, Math.min(idleSec, 60));
-        if (targetPcr >= MPEGTS_PCR_WRAP_SECONDS - 3600) {
-            this.webStreamMaxPcrSec = 0;
-            this.webStreamLastPacketMs = 0;
-            return 0;
-        }
-        return Number(Math.max(0, targetPcr - MPEGTS_MUX_DELAY_SECONDS).toFixed(3));
-    }
-
-    /**
-     * Broadcast an audio chunk to all connected HTTP listeners safely.
-     * @param {Buffer} chunk
-     */
-    broadcastWebAudio(chunk) {
-        if (this.webClients.size === 0) {
-            return;
-        }
-        for (const clientRes of this.webClients) {
-            if (clientRes.writableEnded || clientRes.destroyed) {
-                this.webClients.delete(clientRes);
-                continue;
-            }
-            if (clientRes.writableLength > MAX_WEB_CLIENT_BUFFER_BYTES) {
-                continue;
-            }
-            try {
-                clientRes.write(chunk);
-            } catch (error) {
-                this.webClients.delete(clientRes);
-            }
-        }
     }
 
     //#endregion
@@ -658,9 +566,26 @@ class discord_music {
             return Track.fromGDrive(urlStr, urlStr.split("/")[5], null);
         }
         if (urlStr.startsWith("http")) {
-            return new Track({ url: urlStr, source: 'ytdlp', title: urlStr });
+            return new Track({ url: urlStr, source: TRACK_SOURCE_LABELS.YTDLP, title: urlStr });
         }
         return Track.fromLocal(this.format_local_absolute_url(urlStr));
+    }
+
+    /**
+     * Hydrate Google Drive Track metadata once in-place.
+     * @param {Track} track
+     * @returns {Promise<boolean>}
+     */
+    async hydrateGDriveTrack(track) {
+        if (!track || track.hydrated) {
+            return Boolean(track?.hydrated);
+        }
+        const gdMeta = await this.fetchGdMeta(track.url);
+        if (gdMeta) {
+            track.updateFromGDriveMeta(gdMeta);
+            return true;
+        }
+        return false;
     }
 
     /**
@@ -717,7 +642,7 @@ class discord_music {
         try {
             if (!next_song_track) {
                 const currentTrack = this.queue[this.nowplaying];
-                if (!force && currentTrack != undefined && currentTrack.source === 'ytdlp' && currentTrack.isLive) {
+                if (!force && currentTrack != undefined && currentTrack.source === TRACK_SOURCE_LABELS.YTDLP && currentTrack.isLive) {
                     // Live tracks have TTL = 0: re-check live status right when idle/reconnecting
                     const alive = await this.refreshYtDlpTrack(currentTrack);
                     is_LIVE = alive && currentTrack.isLive;
@@ -875,6 +800,7 @@ class discord_music {
     reset_music_parms() {
         this.queue = [];
         this.nowplaying = -1;
+        this.webBroadcaster?.clearNowPlaying();
     }
 
     clearAll(args) {
@@ -941,34 +867,7 @@ class discord_music {
         this.is_sending_panel = true;
         this.deleteOldPanel(args);
 
-        let row2 = new ActionRowBuilder();
-        /*
-                if (!connection) {
-                    //this.last_at_channel.send({ content: 'No connection detected' });
-                    row2.addComponents(
-                        new ButtonBuilder()
-                        .setCustomId('add')
-                        .setLabel('Add')
-                        .setStyle(ButtonStyle.Primary),
-                        new ButtonBuilder()
-                        .setCustomId('join')
-                        .setLabel('Join')
-                        .setStyle(ButtonStyle.Primary),
-                        new ButtonBuilder()
-                        .setCustomId('leave')
-                        .setLabel('Leave')
-                        .setStyle(ButtonStyle.Danger)
-                        .setDisabled(true),
-                        new ButtonBuilder()
-                        .setCustomId('queue')
-                        .setLabel('Queue')
-                        .setStyle(ButtonStyle.Primary),
-                    );
-
-                } else {
-                    console.log('connection detected');
-        */
-        row2.addComponents(
+        let row2 = new ActionRowBuilder().addComponents(
             new ButtonBuilder()
                 .setCustomId('add')
                 .setLabel('⏏📀Add')
@@ -976,9 +875,7 @@ class discord_music {
             new ButtonBuilder()
                 .setCustomId('join')
                 .setLabel('📡Join')
-                .setStyle(ButtonStyle.Primary)
-            //                .setDisabled(true)
-            ,
+                .setStyle(ButtonStyle.Primary),
             new ButtonBuilder()
                 .setCustomId('leave')
                 .setLabel('⛔Leave')
@@ -987,14 +884,11 @@ class discord_music {
                 .setCustomId('queue')
                 .setLabel('🗒Queue')
                 .setStyle(ButtonStyle.Primary),
-
             new ButtonBuilder()
                 .setCustomId('stop')
                 .setLabel('⏹Stop')
                 .setStyle(ButtonStyle.Danger),
         );
-
-        //        }
 
 
 
@@ -1100,18 +994,13 @@ class discord_music {
         }
 
         try {
-            if (track.source === 'ytdlp') {
+            if (track.source === TRACK_SOURCE_LABELS.YTDLP) {
                 // UI refresh should never re-query live tracks; only hydrate missing non-live metadata once
                 if (!track.hydrated && !track.isLive) {
                     await this.refreshYtDlpTrack(track);
                 }
-            } else if (track.source === 'gdrive') {
-                if (!track.hydrated) {
-                    const gdMeta = await this.fetchGdMeta(track.url);
-                    if (gdMeta) {
-                        track.updateFromGDriveMeta(gdMeta);
-                    }
-                }
+            } else if (track.source === TRACK_SOURCE_LABELS.GDRIVE) {
+                await this.hydrateGDriveTrack(track);
                 if (track.duration === null) {
                     const gdId = track.gdId || track.url.split("/")[5];
                     const sendURL = "https://drive.google.com/uc?export=open&confirm=yTib&id=" + gdId;
@@ -1343,7 +1232,7 @@ class discord_music {
             this.join_channel(args);
         }
 
-        if (track.source === 'ytdlp') {
+        if (track.source === TRACK_SOURCE_LABELS.YTDLP) {
             // Hydrate if missing essential metadata, or re-check live tracks (TTL = 0) unless just refreshed by next_song
             if (!track.hydrated || (track.isLive && !skipLiveRefresh)) {
                 const ok = await this.refreshYtDlpTrack(track);
@@ -1354,7 +1243,7 @@ class discord_music {
                 }
             }
             this.play_YT_url(track, begin_t, forceD);
-        } else if (track.source === 'gdrive') {
+        } else if (track.source === TRACK_SOURCE_LABELS.GDRIVE) {
             this.play_GD_url(track, begin_t, forceD);
         } else {
             this.play_local_url(track.url, begin_t);
@@ -1414,12 +1303,8 @@ class discord_music {
 
                             const baseYtDlpOptions = [
                                 url,
-                                '--js-runtimes',
-                                'node',
-                                '--cookies',
-                                './cookies.txt',
-                                '-f',
-                                'bestaudio[acodec=opus]/bestaudio[ext=aac]/bestaudio/best',
+                                ...YTDLP_BASE_ARGS,
+                                ...YTDLP_AUDIO_FORMAT_ARGS,
                             ];
                             const ytdlpOptions = OPUSDownload
                                 ? [...baseYtDlpOptions, '--recode-video', 'opus', '--embed-thumbnail', '-o', fileUrlWithoutFormat]
@@ -1484,12 +1369,7 @@ class discord_music {
         const track = this.normalizeTrack(trackOrUrl);
         const url = track.url;
         var GD_ID = track.gdId || url.split("/")[5];
-        if (!track.hydrated) {
-            const gdMeta = await this.fetchGdMeta(url);
-            if (gdMeta) {
-                track.updateFromGDriveMeta(gdMeta);
-            }
-        }
+        await this.hydrateGDriveTrack(track);
         var file_name = track.title.toString().replace(/\:|\/|\\|\||\"|\*|\<|\>|\?/g, "");
         var file_url = this.format_local_absolute_url(path.join(music_temp_dir, file_name));
         this.fileUrlCreateIfNotExist(music_temp_dir);
@@ -1674,13 +1554,9 @@ class discord_music {
         this.YTDLPAbortController = controller;
         return ytDlpWrap.execStream(
             [
-                '--js-runtimes',
-                'node',
+                ...YTDLP_BASE_ARGS,
                 '--no-live-from-start',
-                '--cookies',
-                './cookies.txt',
-                '-f',
-                'bestaudio[acodec=opus]/bestaudio[ext=aac]/bestaudio/best',
+                ...YTDLP_AUDIO_FORMAT_ARGS,
                 url
             ], {},
             controller.signal
@@ -1710,10 +1586,7 @@ class discord_music {
             var data = await ytDlpWrap.execPromise([
                 '--flat-playlist',
                 '-J',
-                '--js-runtimes',
-                'node',
-                '--cookies',
-                './cookies.txt',
+                ...YTDLP_BASE_ARGS,
                 '--simulate',
                 '--',
                 url
@@ -1787,26 +1660,16 @@ class discord_music {
                 // Print folder name
                 //  console.log("\n[" + dir + "]");
                 files.forEach((file) => {
-                    // Print file name
-                    //console.log(file);
-                    var file_full_path = path.join(dir, file);
-                    ((file_full_path) => {
-                        // Get file stat
-                        fs.stat(file_full_path, (err, stats) => {
-                            if (!err) {
-                                if (stats.isDirectory()) {
-                                    this.fetch_cache_files(file_full_path, is_add_to_pl);
-                                } else {
-                                    //is file
-                                    this.cache_queue_io(file_full_path, is_add_to_pl);
-                                }
-
+                    const file_full_path = path.join(dir, file);
+                    fs.stat(file_full_path, (statErr, stats) => {
+                        if (!statErr) {
+                            if (stats.isDirectory()) {
+                                this.fetch_cache_files(file_full_path, is_add_to_pl);
+                            } else {
+                                this.cache_queue_io(file_full_path, is_add_to_pl);
                             }
-                        });
-                    })(file_full_path);
-
-
-
+                        }
+                    });
                 });
             } else {
                 //dir might be the file
@@ -1944,8 +1807,12 @@ class discord_music {
                 currentTrack?.isLive || /\.(mp4|mkv)$/i.test(localFilePath || currentTrack?.url || '')
             );
 
-            if (webAwakeLock && !hasNativeVideo) {
+            if (this.webBroadcaster && !hasNativeVideo) {
                 coverFile = await createTrackCoverFile(currentTrack, localFilePath, defaultCoverImage);
+            }
+
+            if (this.webBroadcaster) {
+                this.webBroadcaster.updateNowPlaying(currentTrack, coverFile?.coverJpeg || null);
             }
 
             var streamOpt;
@@ -1957,67 +1824,24 @@ class discord_music {
                 ffmpeg_audio_stream_C.seekInput(Math.ceil(BT / 1000));
             }
 
-            const highQualityAudioOpts = ['-c:a', 'libopus', '-b:a', '510k', '-vbr', 'on'];
-            const tsOffsetSec = webAwakeLock ? this.getNextWebStreamTsOffset() : 0;
-            const mpegtsStreamOpts = [
-                '-output_ts_offset', String(tsOffsetSec),
-                '-mpegts_flags', '+initial_discontinuity+resend_headers',
-                '-pat_period', '0.2',
-            ];
-
-            if (webAwakeLock && hasNativeVideo) {
-                // Preserve live video / native video track for VLC (Video=0x100, Audio=0x101)
+            if (this.webBroadcaster) {
+                if (!hasNativeVideo && coverFile) {
+                    ffmpeg_audio_stream_C
+                        .input(coverFile.coverPath)
+                        .inputOptions(['-loop', '1', '-framerate', '2']);
+                }
                 ffmpeg_audio_stream_C
-                    .outputOptions([
-                        '-map', '0:v?',
-                        '-map', '0:a',
-                        '-streamid', '0:256',
-                        '-streamid', '1:257',
-                        '-c:v', 'libx264',
-                        '-preset', 'ultrafast',
-                        '-tune', 'zerolatency',
-                        '-pix_fmt', 'yuv420p',
-                        ...highQualityAudioOpts,
-                        ...mpegtsStreamOpts,
-                    ])
-                    .audioChannels(2)
-                    .audioFrequency(48000)
-                    .toFormat('mpegts');
-            } else if (webAwakeLock && coverFile) {
-                // Loop static cover at low 2fps (-shortest) so PCR on PID 0x100 keeps advancing for VLC
-                // (prevents VLC stalling at Buffering 0% on live->audio switch and lets mid-song clients see the cover)
-                ffmpeg_audio_stream_C
-                    .input(coverFile.coverPath)
-                    .inputOptions(['-loop', '1', '-framerate', '2'])
-                    .outputOptions([
-                        '-shortest',
-                        '-map', '1:v',
-                        '-map', '0:a',
-                        '-streamid', '0:256',
-                        '-streamid', '1:257',
-                        '-c:v', 'libx264',
-                        '-preset', 'ultrafast',
-                        '-tune', 'zerolatency',
-                        '-crf', '28',
-                        '-g', '4',
-                        '-x264-params', 'rc-lookahead=0:bframes=0:aud=1',
-                        '-pix_fmt', 'yuv420p',
-                        '-vf', 'scale=640:360:force_original_aspect_ratio=decrease,pad=640:360:(ow-iw)/2:(oh-ih)/2',
-                        ...highQualityAudioOpts,
-                        ...mpegtsStreamOpts,
-                    ])
+                    .outputOptions(this.webBroadcaster.buildMpegTsOptions({
+                        hasNativeVideo,
+                        hasCoverInput: Boolean(!hasNativeVideo && coverFile),
+                        track: currentTrack,
+                    }))
                     .audioChannels(2)
                     .audioFrequency(48000)
                     .toFormat('mpegts');
             } else {
-                // Audio-only fallback still locks Audio PID to 0x101 so it never collides with Video PID 0x100
                 ffmpeg_audio_stream_C
-                    .outputOptions([
-                        '-map', '0:a',
-                        '-streamid', '0:257',
-                        ...highQualityAudioOpts,
-                        ...mpegtsStreamOpts,
-                    ])
+                    .outputOptions(['-map', '0:a', ...HIGH_QUALITY_AUDIO_OPTS])
                     .audioChannels(2)
                     .audioFrequency(48000)
                     .toFormat('mpegts');
@@ -2053,36 +1877,10 @@ class discord_music {
                 coverFile?.cleanup();
             });
 
-            // Use a Transform tap instead of streamOpt.on('data') so backpressure flows smoothly,
-            // while keeping broadcast chunks 188-byte MPEG-TS aligned and tracking PCR for seamless switches.
+            // Use broadcaster's Transform tap to preserve backpressure, 188-byte TS alignment, PCR tracking, and web radio feed
             let resourceStream = streamOpt;
-            if (webAwakeLock) {
-                let tsRemainder = Buffer.alloc(0);
-                const tapStream = new Transform({
-                    transform: (chunk, encoding, callback) => {
-                        const data = tsRemainder.length > 0 ? Buffer.concat([tsRemainder, chunk]) : chunk;
-                        let offset = 0;
-                        while (offset < data.length && data[offset] !== 0x47) {
-                            offset++;
-                        }
-                        const usable = Math.floor((data.length - offset) / MPEGTS_PACKET_SIZE) * MPEGTS_PACKET_SIZE;
-                        if (usable > 0) {
-                            const aligned = data.subarray(offset, offset + usable);
-                            const maxPcr = scanMaxMpegTsPcrSeconds(aligned);
-                            if (maxPcr >= 0) {
-                                this.webStreamLastPacketMs = Date.now();
-                                if (maxPcr > this.webStreamMaxPcrSec) {
-                                    this.webStreamMaxPcrSec = maxPcr;
-                                }
-                            }
-                            this.broadcastWebAudio(aligned);
-                            tsRemainder = data.subarray(offset + usable);
-                        } else {
-                            tsRemainder = data.subarray(offset);
-                        }
-                        callback(null, chunk);
-                    },
-                });
+            if (this.webBroadcaster) {
+                const tapStream = this.webBroadcaster.createTapStream();
                 streamOpt.pipe(tapStream);
                 streamOpt.on("end", () => {
                     console.log("streamEnd");
@@ -2290,4 +2088,5 @@ module.exports = {
     //name: 'music_func.js',
     discord_music,
     Track,
+    TRACK_SOURCE_LABELS,
 }

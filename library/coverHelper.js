@@ -6,27 +6,26 @@ const { ffmpegPath } = require('ffmpeg-ffprobe-static');
 
 const defaultCoverCache = new Map();
 
+const JPEG_OUTPUT_ARGS = [
+    '-vf', 'scale=640:-2',
+    '-q:v', '4',
+    '-frames:v', '1',
+    '-f', 'image2pipe',
+    '-vcodec', 'mjpeg',
+    'pipe:1',
+];
+
 /**
- * Extract embedded cover art from a local audio file and scale to JPEG.
- * @param {string} filePath
+ * Shared FFmpeg file-to-JPEG conversion helper.
+ * @param {string} inputPath
+ * @param {string[]} [extraArgs=[]]
  * @returns {Promise<Buffer|null>}
  */
-function extractEmbeddedCoverJpeg(filePath) {
+function runFfmpegFileToJpeg(inputPath, extraArgs = []) {
     return new Promise((resolve) => {
         execFile(
             ffmpegPath,
-            [
-                '-v', 'error',
-                '-i', filePath,
-                '-an',
-                '-map', '0:v:0',
-                '-vf', 'scale=640:-2',
-                '-q:v', '4',
-                '-frames:v', '1',
-                '-f', 'image2pipe',
-                '-vcodec', 'mjpeg',
-                'pipe:1',
-            ],
+            ['-v', 'error', '-i', inputPath, ...extraArgs, ...JPEG_OUTPUT_ARGS],
             { encoding: 'buffer', maxBuffer: 5 * 1024 * 1024, timeout: 8000 },
             (err, stdout) => {
                 if (err || !stdout || stdout.length === 0) {
@@ -39,33 +38,12 @@ function extractEmbeddedCoverJpeg(filePath) {
 }
 
 /**
- * Convert an image file on disk to JPEG Buffer.
- * @param {string} imagePath
+ * Extract embedded cover art from a local audio file and scale to JPEG.
+ * @param {string} filePath
  * @returns {Promise<Buffer|null>}
  */
-function convertImageFileToJpeg(imagePath) {
-    return new Promise((resolve) => {
-        execFile(
-            ffmpegPath,
-            [
-                '-v', 'error',
-                '-i', imagePath,
-                '-vf', 'scale=640:-2',
-                '-q:v', '4',
-                '-frames:v', '1',
-                '-f', 'image2pipe',
-                '-vcodec', 'mjpeg',
-                'pipe:1',
-            ],
-            { encoding: 'buffer', maxBuffer: 5 * 1024 * 1024, timeout: 8000 },
-            (err, stdout) => {
-                if (err || !stdout || stdout.length === 0) {
-                    return resolve(null);
-                }
-                resolve(stdout);
-            }
-        );
-    });
+function extractEmbeddedCoverJpeg(filePath) {
+    return runFfmpegFileToJpeg(filePath, ['-an', '-map', '0:v:0']);
 }
 
 /**
@@ -75,16 +53,7 @@ function convertImageFileToJpeg(imagePath) {
  */
 function convertImageBufferToJpeg(inputBuf) {
     return new Promise((resolve) => {
-        const proc = spawn(ffmpegPath, [
-            '-v', 'error',
-            '-i', 'pipe:0',
-            '-vf', 'scale=640:-2',
-            '-q:v', '4',
-            '-frames:v', '1',
-            '-f', 'image2pipe',
-            '-vcodec', 'mjpeg',
-            'pipe:1',
-        ]);
+        const proc = spawn(ffmpegPath, ['-v', 'error', '-i', 'pipe:0', ...JPEG_OUTPUT_ARGS]);
         const chunks = [];
         const timer = setTimeout(() => {
             proc.kill('SIGKILL');
@@ -120,7 +89,7 @@ async function getDefaultCoverJpeg(defaultImagePath) {
     if (!fs.existsSync(resolved)) {
         return null;
     }
-    const jpeg = await convertImageFileToJpeg(resolved);
+    const jpeg = await runFfmpegFileToJpeg(resolved);
     if (jpeg) {
         defaultCoverCache.set(resolved, jpeg);
     }
@@ -164,7 +133,7 @@ async function resolveCoverJpeg(track, localFilePath, defaultImagePath) {
  * @param {Object|null} track
  * @param {string|null} localFilePath
  * @param {string} defaultImagePath
- * @returns {Promise<{ coverPath: string, cleanup: () => void }|null>}
+ * @returns {Promise<{ coverPath: string, coverJpeg: Buffer, cleanup: () => void }|null>}
  */
 async function createTrackCoverFile(track, localFilePath, defaultImagePath) {
     const coverJpeg = await resolveCoverJpeg(track, localFilePath, defaultImagePath);
@@ -183,11 +152,12 @@ async function createTrackCoverFile(track, localFilePath, defaultImagePath) {
         fs.promises.unlink(coverPath).catch(() => {});
     };
 
-    return { coverPath, cleanup };
+    return { coverPath, coverJpeg, cleanup };
 }
 
 module.exports = {
     extractEmbeddedCoverJpeg,
+    getDefaultCoverJpeg,
     resolveCoverJpeg,
     createTrackCoverFile,
 };

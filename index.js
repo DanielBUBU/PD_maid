@@ -109,10 +109,10 @@ if (clientId && rpc) {
 }
 var usedGuildId = [];
 var childs = [];
-var childsServerUrl = [];
+var childsServerBaseUrl = [];
 
 function createProcess(guilds, index) {
-    if (childsServerUrl[index] === undefined) {
+    if (childsServerBaseUrl[index] === undefined) {
         addChildProxy(index);
     }
     var workerProcess = child_process.fork('./library/login.js', [JSON.stringify(guilds), index]);
@@ -122,7 +122,7 @@ function createProcess(guilds, index) {
         //console.log(index + ")child Message:");
         //console.log(data);
         if (data.Port != undefined) {
-            childsServerUrl[index] = "http://127.0.0.1:" + data.Port + "/0.hls";
+            childsServerBaseUrl[index] = `http://127.0.0.1:${data.Port}`;
             console.log(index + ")child SetPort:" + data.Port);
         }
     });
@@ -135,22 +135,22 @@ function createProcess(guilds, index) {
     return workerProcess;
 }
 
-function addChildProxy(index) {
-    const childPort = port + index + 1;
-    const childUrl = `http://127.0.0.1:${childPort}/0.hls`;
-    childsServerUrl[index] = childUrl;
-
-    const childMsgHandler = (req, res) => {
+function createChildProxyHandler(index, upstreamPath, { logDisconnect = false } = {}) {
+    return (req, res) => {
         if (req.method === 'HEAD') {
             res.status(200).end();
             return;
         }
 
-        const targetUrl = childsServerUrl[index];
+        const targetUrl = `${childsServerBaseUrl[index]}${upstreamPath}`;
+        const reqHeaders = {};
+        if (req.headers['icy-metadata']) {
+            reqHeaders['Icy-MetaData'] = req.headers['icy-metadata'];
+        }
         let upstreamRes = null;
         let cleaned = false;
 
-        const proxyReq = http.get(targetUrl, (proxyRes) => {
+        const proxyReq = http.get(targetUrl, { headers: reqHeaders }, (proxyRes) => {
             upstreamRes = proxyRes;
             if (res.destroyed || res.writableEnded) {
                 proxyRes.destroy();
@@ -162,8 +162,8 @@ function addChildProxy(index) {
             delete forwardHeaders['keep-alive'];
 
             res.writeHead(proxyRes.statusCode || 200, {
-                ...forwardHeaders,
                 'Cache-Control': 'no-cache',
+                ...forwardHeaders,
             });
             res.flushHeaders();
             proxyRes.pipe(res);
@@ -175,7 +175,9 @@ function addChildProxy(index) {
                 }
             });
             proxyRes.once('end', () => {
-                console.log(`${index})web Client disconnected(complete) from parent`);
+                if (logDisconnect) {
+                    console.log(`${index})web Client disconnected(complete) from parent`);
+                }
                 if (!res.writableEnded) {
                     res.end();
                 }
@@ -199,15 +201,39 @@ function addChildProxy(index) {
             if (upstreamRes) {
                 upstreamRes.destroy();
             }
-            console.log(`${index})web Client disconnected(${reason}) from parent`);
+            if (logDisconnect) {
+                console.log(`${index})web Client disconnected(${reason}) from parent`);
+            }
         };
 
         res.once('error', () => cleanup('error'));
         res.once('close', () => cleanup('close'));
     };
+}
+
+function addChildProxy(index) {
+    const childPort = port + index + 1;
+    childsServerBaseUrl[index] = `http://127.0.0.1:${childPort}`;
 
     const hlsPath = `/${index}.hls`;
-    app.get(hlsPath, childMsgHandler);
+    app.get(hlsPath, createChildProxyHandler(index, '/0.hls', { logDisconnect: true }));
+
+    // Web Radio routes (pure-audio browser player + SSE metadata + cover)
+    const radioPageHandler = createChildProxyHandler(index, '/radio');
+    app.get(`/${index}`, (req, res, next) => {
+        if (!req.path.endsWith('/')) {
+            res.redirect(302, `${req.path}/`);
+            return;
+        }
+        next();
+    }, radioPageHandler);
+    app.get(`/${index}/radio`, radioPageHandler);
+    app.use(`/${index}/assets`, (req, res) => {
+        createChildProxyHandler(index, `/assets${req.url}`)(req, res);
+    });
+    app.get(`/${index}/audio`, createChildProxyHandler(index, '/audio', { logDisconnect: true }));
+    app.get(`/${index}/events`, createChildProxyHandler(index, '/events'));
+    app.get(`/${index}/cover`, createChildProxyHandler(index, '/cover'));
 
     const childM3uHandler = (req, res) => {
         res.set({ 'Content-Type': 'application/force-download', 'Content-disposition': 'attachment; filename=file.m3u' });

@@ -1,10 +1,7 @@
 const fs = require('fs');
 const { Collection } = require('discord.js');
-var path = require('path');
-const {
-    authed_user_id = [],
-    personalLock = false,
-} = require(path.join(process.cwd(), './config.json'));
+const { personalLock } = require('./config');
+const { isAuthedUser } = require('./discordHelpers');
 
 
 function load_events(client, dmobj, cmdobj, authedGuildIDs) {
@@ -26,7 +23,7 @@ function load_events(client, dmobj, cmdobj, authedGuildIDs) {
                     //has guild param and it's not in authed ID's
                     return;
                 }
-                if (!event.isGlobalEvent && (personalLock && args[0].user && !authed_user_id.find(element => element == args[0].user.id))) {
+                if (!event.isGlobalEvent && (personalLock && args[0].user && !isAuthedUser(args[0]))) {
 
                     try {
                         args[0].reply({ content: "You shall no pass <@" + args[0].user.id + ">" });
@@ -72,8 +69,6 @@ class commands {
             try {
                 if (commandStr === "music") {
                     command.execute(this.client, this.dmobj, args);
-                } else if (commandStr === "memsnap") {
-                    //heapdump.writeSnapshot();
                 } else {
                     command.execute(this.client, args, argsStr);
                 }

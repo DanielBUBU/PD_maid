@@ -1,9 +1,8 @@
-const { SlashCommandBuilder } = require('@discordjs/builders');
-var path = require('path');
-const { authed_user_id } = require(path.join(process.cwd(), './config.json'));
 const {
+    SlashCommandBuilder,
     PermissionFlagsBits,
 } = require('discord.js');
+const { isAuthedUser } = require('../library/discordHelpers');
 
 module.exports = {
     data: new SlashCommandBuilder()
@@ -35,37 +34,12 @@ module.exports = {
      * @param {*} argsStr 
      */
     async execute(client, args, argsStr) {
-        var notAuthed = true;
         var optContent = " ";
         var optSticker = client.guilds.cache
             .get(args.guildId).stickers.cache.filter((s) => {
-                return s.name === argsStr[2]
+                return s.name === argsStr?.[2]
             });
-        authed_user_id.forEach((protectedID) => {
-            //for messages
-            try {
-                if (protectedID == args.author.id) {
-                    notAuthed = false;
-                } else {
-                    notPassTag = args.author.tag;
-                }
-            } catch (error) {
-
-            }
-
-            //for interaction
-            try {
-                if (protectedID == args.user.id) {
-                    notAuthed = false;
-                } else {
-                    notPassTag = args.user.tag;
-                }
-            } catch (error) {
-
-            }
-        })
-        if (notAuthed || !argsStr || !(argsStr[0] || optSticker.size)) {
-            //args.reply("You shall no pass:" + notPassTag)
+        if (!isAuthedUser(args) || !argsStr || !(argsStr[0] || optSticker.size)) {
             return;
         }
         if (argsStr[0]) {

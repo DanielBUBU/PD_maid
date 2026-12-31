@@ -1,10 +1,13 @@
-const { SlashCommandBuilder } = require('@discordjs/builders');
-
+const path = require('path');
 const {
+    SlashCommandBuilder,
     AttachmentBuilder,
     EmbedBuilder,
 } = require('discord.js');
-const file = new AttachmentBuilder('./assets/disgust.png');
+const { defaultCoverImage } = require('../library/config');
+
+const coverName = path.basename(defaultCoverImage);
+const file = new AttachmentBuilder(defaultCoverImage, { name: coverName });
 
 module.exports = {
     data: new SlashCommandBuilder()
@@ -18,7 +21,7 @@ module.exports = {
             //.setAuthor('Some name', 'https://i.imgur.com/wSTFkRM.png', 'https://discord.js.org')
             .setDescription('Command list of the bot')
             //.setThumbnail('attachment://disgust.png')
-            .setImage('attachment://disgust.png')
+            .setImage(`attachment://${coverName}`)
             .setTimestamp()
             //.setFooter('Some footer text here', 'https://i.imgur.com/wSTFkRM.png');
         args.channel.send({ embeds: [output_embed], files: [file] });

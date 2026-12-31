@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PD_Maid Radio</title>
+  <link rel="stylesheet" href="./assets/styles/radio.css">
+  <script src="./assets/scripts/radio.js" defer></script>
+</head>
+<body>
+  <main class="card">
+    <div class="cover-wrap">
+      <img id="cover" src="./cover" alt="Cover">
+    </div>
+    <span class="badge" id="badge">RADIO</span>
+    <h1 class="title" id="title">待機中</h1>
+    <p class="artist" id="artist">PD_Maid Radio</p>
+    <div class="controls">
+      <button id="toggleBtn" type="button">▶ 收聽電台</button>
+      <label class="vol">
+        🔊
+        <input id="vol" type="range" min="0" max="1" step="0.02" value="0.8">
+      </label>
+    </div>
+    <div class="status" id="status">點擊播放開始收聽</div>
+    <div class="links">
+      VLC 影音串流：可於 VLC 開啟對應 <code>.hls</code> 網址觀看直播影像
+    </div>
+    <audio id="player" preload="none"></audio>
+  </main>
+</body>
+</html>

@@ -1,10 +1,7 @@
 const {
     Client
 } = require('discord.js');
-var path = require('path');
-const {
-    APS = false
-} = require(path.join(process.cwd(), './config.json'));
+const { APS } = require('../library/config');
 const { commands } = require('../library/importCommand');
 const { discord_music } = require('../music_functions/music_func');
 
@@ -26,7 +23,7 @@ module.exports = {
         console.log(`${addedMember.user.tag} joined`);
         if (APS && addedMember.user.bot) {
             try {
-                addedMember.kick("Don't get close to my master");
+                await addedMember.kick("Don't get close to my master");
                 console.log(`${addedMember.user.tag} kicked`);
             } catch (error) {
                 console.log(error);

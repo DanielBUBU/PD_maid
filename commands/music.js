@@ -1,5 +1,4 @@
-const { SlashCommandBuilder } = require('@discordjs/builders');
-const { Client, Message } = require('discord.js');
+const { SlashCommandBuilder, Client, Message } = require('discord.js');
 var path = require('path');
 const { discord_music } = require('../music_functions/music_func');
 

@@ -3,7 +3,6 @@
 const YTDlpWrapType = require('yt-dlp-wrap-plus').default;
 const os = require("os");
 
-const express = require('express');
 /**
  * @type {YTDlpWrapType}
  */
@@ -62,16 +61,20 @@ const {
 //#endregion
 
 const {
-    YT_COOKIE = "",
-    music_temp_dir = "music_temp/",
-    authed_user_id = [],
-    download_chunk_size = 4194304,
-    clear_console = true,
-    YTCache = true,
-    show_queue_len = 10,
-    webAwakeLock = false,
-    OPUSDownload = false
-} = require(path.join(process.cwd(), '/config.json'));
+    YT_COOKIE,
+    music_temp_dir,
+    download_chunk_size,
+    clear_console,
+    YTCache,
+    show_queue_len,
+    defaultCoverImage,
+    webAwakeLock,
+    OPUSDownload,
+    DEFAULT_BOT_PRESENCE,
+} = require('../library/config');
+const { isAuthedUser } = require('../library/discordHelpers');
+const { createTrackCoverFile } = require('../library/coverHelper');
+const { WebStreamBroadcaster, HIGH_QUALITY_AUDIO_OPTS } = require('../library/webStreamBroadcaster');
 
 var initPlayer = createAudioPlayer({
     behaviors: {
@@ -80,68 +83,261 @@ var initPlayer = createAudioPlayer({
     },
 });
 
-const { Transform, setDefaultHighWaterMark } = require('stream');
+const MAX_MESSAGE_EMBEDS_CHARS = 5800;
+const ALLOWED_AUDIO_EXTS = new Set(["mp3", "wav", "flac", "webm", "mp4", "mkv", "opus"]);
+const LOOP_MODE_LABELS = ["None", "🔂Single", "🔁Multiple"];
+const YTDLP_BASE_ARGS = ['--js-runtimes', 'node', '--cookies', './cookies.txt'];
+const YTDLP_AUDIO_FORMAT_ARGS = ['-f', 'bestaudio[acodec=opus]/bestaudio[ext=aac]/bestaudio/best'];
 
-const DEFAULT_CAPACITY = 5;
+/**
+ * Unified track source enum used for both branching and display labeling.
+ */
+const TRACK_SOURCE_LABELS = Object.freeze({
+    YTDLP: 'YTDLP',
+    LIVE: 'LIVE',
+    GDRIVE: 'GDrive',
+    LOCAL: 'Local',
+});
 
-class BufferingTransform extends Transform {
-    capacity;
-    delay;
-    pending;
-    pipes;
+/**
+ * Unified Track class encapsulating metadata and track-level operations.
+ * Instantiate via `new Track(options)` or static factories (`Track.fromYtDlp`, `Track.fromLocal`, `Track.fromGDrive`).
+ */
+class Track {
+    url = '';
+    source = TRACK_SOURCE_LABELS.LOCAL;
+    title = '';
+    displayId = null;
+    duration = null;
+    uploader = 'Unknown';
+    thumbnail = null;
+    isLive = false;
+    hydrated = false;
+    gdId = null;
+
+    /**
+     * @param {Partial<Track>} [options={}]
+     */
     constructor(options = {}) {
-        super(options);
-
-        this.capacity = options.capacity || DEFAULT_CAPACITY;
-        this.delay = options.delay || 25
-        this.pending = [];
-        this.pipes = 0;
-        return;
-    }
-
-    get atCapacity() {
-        return this.pending.length >= this.capacity;
-    }
-
-    _transform(chunk, encoding, cb) {
-
-        this.pending.push([chunk, encoding]);
-
-        if (this.atCapacity) {
-            if (this.pipes > 0) {
-                //console.log(this.pending.length)
-                this.push(...this.pending.shift());
-            } else {
-                this.pending = [];
-            }
-        }
-        if (cb != undefined) {
-            cb();
+        Object.assign(this, options);
+        if (!this.title) {
+            this.title = this.url;
         }
     }
 
-    _flush(cb) {
-        console.log("flush")
+    /**
+     * Build a Track from full yt-dlp info JSON or a --flat-playlist entry.
+     * @param {Object} raw
+     * @param {string} [fallbackUrl='']
+     * @param {boolean} [isFullInfo=true]
+     * @returns {Track}
+     */
+    static fromYtDlp(raw, fallbackUrl = '', isFullInfo = true) {
+        const url = isFullInfo
+            ? (raw.original_url || raw.webpage_url || fallbackUrl)
+            : (raw.url || raw.webpage_url || `https://www.youtube.com/watch?v=${raw.id}`);
+        const isLive = Boolean(raw.is_live || raw.live_status === 'is_live');
+        const thumbnail = raw.thumbnail
+            || (Array.isArray(raw.thumbnails) && raw.thumbnails.length > 0
+                ? raw.thumbnails[raw.thumbnails.length - 1].url
+                : null);
+        const duration = typeof raw.duration === 'number' && Number.isFinite(raw.duration)
+            ? raw.duration
+            : null;
+        const displayId = raw.display_id || raw.id || null;
+        const rawTitle = raw.fulltitle || raw.title || null;
+        const hydrated = isFullInfo || Boolean(rawTitle && displayId && (isLive || duration !== null));
 
-        while (this.pending.length > 0) {
-            if (this.pipes > 0) {
-                this.push(...this.pending.shift());
-            } else {
-                this.pending = [];
-            }
-        }
-
-        if (cb != undefined) {
-            cb();
-        }
+        return new Track({
+            url,
+            source: TRACK_SOURCE_LABELS.YTDLP,
+            title: rawTitle || url,
+            displayId,
+            duration,
+            uploader: raw.uploader || raw.channel || 'Unknown',
+            thumbnail,
+            isLive,
+            hydrated,
+        });
     }
 
-    _write(chunk, encoding, callback) {
-        this.push(chunk);
-        setTimeout(callback, this.delay);
+    /**
+     * Build a Track for a normalized local file path.
+     * @param {string} normalizedPath
+     * @returns {Track}
+     */
+    static fromLocal(normalizedPath) {
+        return new Track({
+            url: normalizedPath,
+            source: TRACK_SOURCE_LABELS.LOCAL,
+            title: normalizedPath.split('/').pop() || normalizedPath,
+            uploader: TRACK_SOURCE_LABELS.LOCAL,
+        });
     }
-    _final() {
-        this.push(null)
+
+    /**
+     * Build a Track for a Google Drive file URL.
+     * @param {string} gdUrl
+     * @param {string} gdId
+     * @param {Object|null} [metaResult=null]
+     * @returns {Track}
+     */
+    static fromGDrive(gdUrl, gdId, metaResult = null) {
+        const title = metaResult?.og?.title || metaResult?.meta?.title || gdUrl.split('/').pop() || gdId;
+        const uploader = metaResult?.og?.site_name || 'Google Drive';
+        return new Track({
+            url: gdUrl,
+            source: TRACK_SOURCE_LABELS.GDRIVE,
+            gdId,
+            title: String(title),
+            displayId: gdId,
+            uploader: String(uploader),
+            hydrated: Boolean(metaResult),
+        });
+    }
+
+    /**
+     * Get human-readable source tag for radio / VLC display.
+     * @returns {string}
+     */
+    getSourceLabel() {
+        if (this.source === TRACK_SOURCE_LABELS.YTDLP && this.isLive) {
+            return TRACK_SOURCE_LABELS.LIVE;
+        }
+        return this.source || 'Unknown';
+    }
+
+    /**
+     * Format track title for VLC / Web Radio display: "[來源類型]標題 - 作者".
+     * @returns {string}
+     */
+    getDisplayTitle() {
+        const label = this.getSourceLabel();
+        const title = this.title || this.url || 'Unknown';
+        const author = this.uploader || 'Unknown';
+        return `[${label}]${title} - ${author}`;
+    }
+
+    /**
+     * Format track duration into M:SS, H:MM:SS, LIVE, or Unknown.
+     * @returns {string}
+     */
+    getFormattedDuration() {
+        if (this.isLive) {
+            return 'LIVE';
+        }
+        if (typeof this.duration !== 'number' || !Number.isFinite(this.duration) || this.duration < 0) {
+            return 'Unknown';
+        }
+        const total = Math.floor(this.duration);
+        const hours = Math.floor(total / 3600);
+        const minutes = Math.floor((total % 3600) / 60);
+        const secs = total % 60;
+        if (hours > 0) {
+            return `${hours}:${String(minutes).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+        }
+        return `${minutes}:${String(secs).padStart(2, '0')}`;
+    }
+
+    /**
+     * Return valid http(s) URL, or null for local paths.
+     * @returns {string|null}
+     */
+    getHttpUrl() {
+        return this.url && this.url.startsWith('http') ? this.url : null;
+    }
+
+    /**
+     * Check whether this track matches another Track/metadata object.
+     * @param {Track|Object|null|undefined} other
+     * @returns {boolean}
+     */
+    isSameTrack(other) {
+        if (!other) return false;
+        return this === other || (Boolean(this.url) && this.url === other.url);
+    }
+
+    /**
+     * Build a filesystem-safe cache filename (without extension) for yt-dlp downloads.
+     * @returns {string}
+     */
+    getSafeCacheName() {
+        const base = `${this.title || this.url}[${this.displayId || 'unknown'}]`;
+        return base.replace(/\:|\/|\\|\||\"|\*|\<|\>|\?/g, '');
+    }
+
+    /**
+     * Update this Track in-place from fresh yt-dlp video info JSON.
+     * @param {Object} info
+     * @returns {Track}
+     */
+    updateFromYtDlp(info) {
+        const fresh = Track.fromYtDlp(info, this.url, true);
+        Object.assign(this, fresh);
+        return this;
+    }
+
+    /**
+     * Update this Track in-place from Google Drive metadata.
+     * @param {Object|null} metaResult
+     * @returns {Track}
+     */
+    updateFromGDriveMeta(metaResult) {
+        if (!metaResult) return this;
+        this.title = String(metaResult.og?.title || metaResult.meta?.title || this.title);
+        this.uploader = String(metaResult.og?.site_name || this.uploader);
+        this.hydrated = true;
+        return this;
+    }
+
+    /**
+     * Set duration (seconds) after ffprobe and mark hydrated.
+     * @param {number} seconds
+     * @returns {Track}
+     */
+    setDuration(seconds) {
+        const parsed = Number(seconds);
+        if (Number.isFinite(parsed) && parsed >= 0) {
+            this.duration = parsed;
+            this.hydrated = true;
+        }
+        return this;
+    }
+
+    /**
+     * Build a Discord EmbedBuilder representing this Track.
+     * @param {string} authorLabel
+     * @param {Object} [options]
+     * @param {string} [options.color='#7C183D']
+     * @param {boolean} [options.inlineFields=false]
+     * @param {boolean} [options.timestamp=true]
+     * @param {string|null} [options.footerText=null]
+     * @returns {EmbedBuilder}
+     */
+    toEmbed(authorLabel, { color = '#7C183D', inlineFields = false, timestamp = true, footerText = null } = {}) {
+        const embed = new EmbedBuilder()
+            .setColor(color)
+            .setTitle(this.title || this.url)
+            .setAuthor({ name: authorLabel })
+            .addFields([
+                { name: 'Uploader', value: this.uploader || 'Unknown', inline: inlineFields },
+                { name: 'Time', value: this.getFormattedDuration(), inline: inlineFields },
+            ]);
+
+        const httpUrl = this.getHttpUrl();
+        if (httpUrl) {
+            embed.setURL(httpUrl);
+        }
+        if (this.thumbnail) {
+            embed.setThumbnail(this.thumbnail);
+        }
+        if (footerText) {
+            embed.setFooter({ text: footerText });
+        }
+        if (timestamp) {
+            embed.setTimestamp();
+        }
+        return embed;
     }
 }
 
@@ -255,7 +451,7 @@ class DiscordConnectionClass {
             try {
                 this.subscribe.unsubscribe();
                 this.subscribe = undefined;
-                this.connection.subscribe(player);
+                this.subscribe = this.connection.subscribe(player);
             } catch (error) {
 
             }
@@ -303,14 +499,22 @@ class discord_music {
     is_sending_panel = false;
     handling_chunk = false;
     cached_file = [];
-    webListenerSuccessFlag = false;
-    webAudioStream = new BufferingTransform();
-    port
-
+    playYTRequestId = 0;
     /**
-     * @type {Express.Application}
+     * In-flight background yt-dlp cache downloads keyed by target file_url (prevents duplicate concurrent writes).
+     * @type {Map<string, Promise<boolean>>}
      */
-    expressApp = express();
+    activeDownloads = new Map();
+    /**
+     * Stop callback for the currently displayed download progress bar (cleared on Stop/Skip).
+     * @type {(() => void)|null}
+     */
+    activeDownloadBarStop = null;
+    /**
+     * @type {WebStreamBroadcaster|null}
+     */
+    webBroadcaster = null;
+    port;
     //#endregion
 
     //#region constructor & set functions
@@ -322,42 +526,11 @@ class discord_music {
      */
     constructor(client, processIndex) {
         if (webAwakeLock) {
-            this.port = process.env.PORT + processIndex + 1 || 4000 + processIndex + 1;
-
-            this.expressApp.get('/0.hls', (req, res) => {
-                res.writeHead(200, {
-                    //'Content-Type': 'audio/ogg',
-                    //"Content-Length": "*",
-                });
-
-                res.on('error', () => {
-                    this.webAudioStream.pipes--;
-                    console.log(processIndex + ")web Client disconnected(error)")
-                });
-                res.on('close', () => {
-                    this.webAudioStream.pipes--;
-                    console.log(processIndex + ")web Client disconnected")
-                });
-                this.webAudioStream.pipe(res);
-                this.webAudioStream.pipes++;
-                console.log(processIndex + ")web Client connected");
-            })
-            while (!this.webListenerSuccessFlag && this.port <= 65535) {
-                try {
-                    this.expressApp.listen(this.port, () => {
-                        this.port--;
-                        console.log(`ChildProcess ${processIndex} listening on port ${this.port}`);
-                        process.send({ Port: this.port });
-                    }).on('connection', function (socket) {
-                        socket.setTimeout(300 * 1000);
-                        // 300 second(5mins) timeout. Change this as you see fit.
-                    });
-                    this.webListenerSuccessFlag = true;
-                } catch (error) {
-                    console.log(error);
-                }
-                this.port++;
-            }
+            this.webBroadcaster = new WebStreamBroadcaster({
+                processIndex,
+                defaultCoverImage,
+            });
+            this.port = this.webBroadcaster.port;
         }
 
         this.set_client(client);
@@ -382,68 +555,153 @@ class discord_music {
 
     //#endregion
 
+    //#region Track helpers
+
+    /**
+     * Normalize a Track instance, plain object, or legacy string URL into a Track instance.
+     * @param {Track|Object|string|null|undefined} trackOrUrl
+     * @returns {Track|null}
+     */
+    normalizeTrack(trackOrUrl) {
+        if (!trackOrUrl) {
+            return null;
+        }
+        if (trackOrUrl instanceof Track) {
+            return trackOrUrl;
+        }
+        if (typeof trackOrUrl === 'object' && trackOrUrl.url && trackOrUrl.source) {
+            return new Track(trackOrUrl);
+        }
+        const urlStr = String(trackOrUrl);
+        if (urlStr.startsWith("https://drive.google.com/file/d/")) {
+            return Track.fromGDrive(urlStr, urlStr.split("/")[5], null);
+        }
+        if (urlStr.startsWith("http")) {
+            return new Track({ url: urlStr, source: TRACK_SOURCE_LABELS.YTDLP, title: urlStr });
+        }
+        return Track.fromLocal(this.format_local_absolute_url(urlStr));
+    }
+
+    /**
+     * Hydrate Google Drive Track metadata once in-place.
+     * @param {Track} track
+     * @returns {Promise<boolean>}
+     */
+    async hydrateGDriveTrack(track) {
+        if (!track || track.hydrated) {
+            return Boolean(track?.hydrated);
+        }
+        const gdMeta = await this.fetchGdMeta(track.url);
+        if (gdMeta) {
+            track.updateFromGDriveMeta(gdMeta);
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * Refresh yt-dlp metadata in-place on a Track instance.
+     * Used for unhydrated tracks or live tracks (track.isLive === true).
+     * @param {Track} track
+     * @returns {Promise<boolean>}
+     */
+    async refreshYtDlpTrack(track) {
+        const info = await this.is_YTdlp_url(track.url);
+        if (!info || info._type === 'playlist') {
+            return false;
+        }
+        track.updateFromYtDlp(info);
+        return true;
+    }
+
+    /**
+     * Probe duration via ffprobe once and save it onto the Track instance.
+     * @param {Track} track
+     * @param {string} probeTargetUrl
+     */
+    async probeTrackDuration(track, probeTargetUrl) {
+        if (track.duration !== null && track.duration !== undefined) {
+            return;
+        }
+        await new Promise((resolve) => {
+            fluentffmpeg.ffprobe(probeTargetUrl, (err, probeData) => {
+                if (!err && probeData?.format?.duration !== undefined) {
+                    track.setDuration(probeData.format.duration);
+                }
+                resolve();
+            });
+        });
+    }
+
+    //#endregion
+
     //#region playlist maintain,connection
 
     //fetching queue and call functions to play song
     /**
      * 
      * @param {Boolean|undefined} [force=false] 
-     * @param {Boolean|undefined|String} [next_song_url=false] 
+     * @param {Boolean|undefined|Object|String} [next_song_track=false] 
      */
-    async next_song(force = false, next_song_url = false) {
+    async next_song(force = false, next_song_track = false) {
         this.PBD = 0;
         this.processing_next_song = true;
         //this.delete_np_embed();
-        var is_LIVE = false;
+        let is_LIVE = false;
+        let skipLiveRefresh = false;
 
         try {
-
-            if (!next_song_url) {
-                if (this.queue[this.nowplaying] != undefined) {
-                    is_LIVE = await this.is_YT_live_url(this.queue[this.nowplaying]);
+            if (!next_song_track) {
+                const currentTrack = this.queue[this.nowplaying];
+                if (!force && currentTrack != undefined && currentTrack.source === TRACK_SOURCE_LABELS.YTDLP && currentTrack.isLive) {
+                    // Live tracks have TTL = 0: re-check live status right when idle/reconnecting
+                    const alive = await this.refreshYtDlpTrack(currentTrack);
+                    is_LIVE = alive && currentTrack.isLive;
+                    skipLiveRefresh = true;
                 }
-                //It was playing something and it's a live video
+                //It was playing something and it's still a live video
                 if (this.nowplaying != -1 && is_LIVE && !force) {
-                    next_song_url = this.queue[this.nowplaying];
+                    next_song_track = this.queue[this.nowplaying];
                 } else {
+                    skipLiveRefresh = false;
                     switch (this.isloop) {
                         case 1:
                             if (this.nowplaying == -1 && this.queue.length > 0) {
                                 this.nowplaying = 0;
                             }
                             //will be undefined if np=-1
-                            next_song_url = this.queue[this.nowplaying];
+                            next_song_track = this.queue[this.nowplaying];
                             break;
                         case 0:
-                            next_song_url = this.popQueue();
+                            next_song_track = this.popQueue();
                             break;
                         case 2:
                             if (this.queue.length > this.nowplaying + 1) {
                                 this.nowplaying++;
-                                next_song_url = this.queue[this.nowplaying];
+                                next_song_track = this.queue[this.nowplaying];
                             } else {
                                 this.nowplaying = 0;
-                                next_song_url = this.queue[this.nowplaying];
+                                next_song_track = this.queue[this.nowplaying];
                             }
                             break;
                         default:
-                            next_song_url = false;
+                            next_song_track = false;
                             break;
                     }
                 }
             }
-            if (next_song_url) {
+            if (next_song_track) {
                 if (clear_console) {
                     console.clear();
                 }
                 try {
-                    this.play_url(next_song_url, 0);
+                    await this.play_url(next_song_track, 0, undefined, false, skipLiveRefresh);
                 } catch (error) {
                     console.error('next_song func error:', error.message);
                     this.next_song(true);
                 }
             } else {
-                console.log("can't get next song path:" + next_song_url);
+                console.log("can't get next song path:" + next_song_track);
                 this.clearAll();
             }
         } catch (error) {
@@ -469,16 +727,14 @@ class discord_music {
 
 
         if (this.last_at_vc_channel) {
-            var sameGuildConnection = this.discordConnections.filter((e, ind, arr) => {
+            this.discordConnections.forEach((e) => {
                 //same guild and not same vc channel
                 if (e.joinConfig.guildId == this.last_at_vc_channel.guildId &&
                     (e.joinConfig.channelId != this.last_at_vc_channel.id || e.isDestroyed)) {
                     e.destroy(args);
-                    return true;
                 }
-                return false;
-            })
-            this.cleanConnectionArr(sameGuildConnection);
+            });
+            this.discordConnections = this.discordConnections.filter((e) => !e.isDestroyed);
             if (!this.discordConnections.find((e) => { return (e.joinConfig.channelId == this.last_at_vc_channel.id) })) {
                 this.discordConnections.push(new DiscordConnectionClass(args, this.player, this.last_at_vc_channel, this.last_interaction))
             }
@@ -512,15 +768,12 @@ class discord_music {
      * @returns {void}
      */
     connection_self_destruct(args) {
-        var targets = this.discordConnections.filter((e, index, array) => {
+        this.discordConnections.forEach((e) => {
             if (e.joinConfig.guildId == args.guildId) {
                 e.destroy(args);
-                return true;
             }
-            return false;
-        })
-        this.cleanConnectionArr(targets);
-
+        });
+        this.discordConnections = this.discordConnections.filter((e) => !e.isDestroyed);
         return;
     }
 
@@ -558,35 +811,36 @@ class discord_music {
     reset_music_parms() {
         this.queue = [];
         this.nowplaying = -1;
+        this.webBroadcaster?.clearNowPlaying();
+    }
+
+    stopActiveDownloadBar() {
+        if (this.activeDownloadBarStop) {
+            const stopFn = this.activeDownloadBarStop;
+            this.activeDownloadBarStop = null;
+            try { stopFn(); } catch {}
+        }
     }
 
     clearAll(args) {
-
-        this.client.user.setPresence({
-            activities: [{
-                name: 'cute,funny,and brutal',
-                type: 1,
-                url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
-            }]
-        });
+        this.playYTRequestId++;
+        this.stopActiveDownloadBar();
+        this.client.user.setPresence(DEFAULT_BOT_PRESENCE);
         try {
-            this.player.stop();
+            this.player.stop(true);
         } catch (error) {
 
         }
+        try {
+            this.YTDLPAbortController?.abort("STOP");
+        } catch (error) {
+
+        }
+        this.processing_next_song = false;
+        this.handling_vc_err = false;
         this.reset_music_parms();
         this.clear_status(true);
         this.send_control_panel(args);
-    }
-
-    /**
-     * 
-     * @param {DiscordConnectionClass[]} filteredEle 
-     * @returns 
-     */
-    cleanConnectionArr(filteredEle) {
-        filteredEle.forEach(f => this.discordConnections.splice(this.discordConnections.findIndex((e) => { return e.isDestroyed }), 1));
-        return
     }
 
     //#endregion
@@ -641,34 +895,7 @@ class discord_music {
         this.is_sending_panel = true;
         this.deleteOldPanel(args);
 
-        let row2 = new ActionRowBuilder();
-        /*
-                if (!connection) {
-                    //this.last_at_channel.send({ content: 'No connection detected' });
-                    row2.addComponents(
-                        new ButtonBuilder()
-                        .setCustomId('add')
-                        .setLabel('Add')
-                        .setStyle(ButtonStyle.Primary),
-                        new ButtonBuilder()
-                        .setCustomId('join')
-                        .setLabel('Join')
-                        .setStyle(ButtonStyle.Primary),
-                        new ButtonBuilder()
-                        .setCustomId('leave')
-                        .setLabel('Leave')
-                        .setStyle(ButtonStyle.Danger)
-                        .setDisabled(true),
-                        new ButtonBuilder()
-                        .setCustomId('queue')
-                        .setLabel('Queue')
-                        .setStyle(ButtonStyle.Primary),
-                    );
-
-                } else {
-                    console.log('connection detected');
-        */
-        row2.addComponents(
+        let row2 = new ActionRowBuilder().addComponents(
             new ButtonBuilder()
                 .setCustomId('add')
                 .setLabel('⏏📀Add')
@@ -676,9 +903,7 @@ class discord_music {
             new ButtonBuilder()
                 .setCustomId('join')
                 .setLabel('📡Join')
-                .setStyle(ButtonStyle.Primary)
-            //                .setDisabled(true)
-            ,
+                .setStyle(ButtonStyle.Primary),
             new ButtonBuilder()
                 .setCustomId('leave')
                 .setLabel('⛔Leave')
@@ -687,18 +912,16 @@ class discord_music {
                 .setCustomId('queue')
                 .setLabel('🗒Queue')
                 .setStyle(ButtonStyle.Primary),
-
             new ButtonBuilder()
                 .setCustomId('stop')
                 .setLabel('⏹Stop')
                 .setStyle(ButtonStyle.Danger),
         );
 
-        //        }
 
 
-
-        const file = new AttachmentBuilder('./assets/disgust.png');
+        const panelCoverName = path.basename(defaultCoverImage);
+        const file = new AttachmentBuilder(defaultCoverImage, { name: panelCoverName });
 
 
         const row1 = new ActionRowBuilder()
@@ -727,23 +950,7 @@ class discord_music {
 
 
             );
-        let loop_mode_str = null;
-
-        switch (this.isloop) {
-            case 1:
-                loop_mode_str = "🔂Single"
-                break;
-            case 0:
-                loop_mode_str = "None"
-                break;
-            case 2:
-                loop_mode_str = "🔁Multiple"
-                break;
-
-            default:
-                loop_mode_str = "Unknown"
-                break;
-        }
+        const loop_mode_str = LOOP_MODE_LABELS[this.isloop] || "Unknown";
 
 
         var queue_str = "None";
@@ -757,7 +964,7 @@ class discord_music {
             //.setURL('https://discord.js.org/')
             //.setAuthor('Some name', 'https://i.imgur.com/wSTFkRM.png', 'https://discord.js.org')
             .setDescription('Control music function here')
-            .setThumbnail('attachment://disgust.png')
+            .setThumbnail(`attachment://${panelCoverName}`)
             .addFields([
                 { name: 'Loop mode', value: loop_mode_str },
                 { name: 'Total queue', value: queue_str },
@@ -792,111 +999,62 @@ class discord_music {
         }
     }
 
-    //send info using url,has special input "Nowplaying"
+    //send info using cached Track (or url fallback), has special input "Nowplaying"
     /**
      * 
-     * @param {String} inp_url 
+     * @param {Object|String} trackOrUrl 
      * @param {String} embed_author_str 
      */
-    async send_info_embed(inp_url, embed_author_str, callbackF) {
-        var video_sec = 0,
-            embed_thumbnail,
-            title_str = "",
-            uploader_str = "Unknown",
-            time_str = "0:00";
-
-        if (this.nowplaying == -1) {
+    async send_info_embed(trackOrUrl, embed_author_str, callbackF) {
+        if (this.nowplaying == -1 || !trackOrUrl) {
             if (callbackF) {
-                callbackF();
+                await callbackF();
+            }
+            return;
+        }
+
+        const track = this.normalizeTrack(trackOrUrl);
+        if (!track) {
+            if (callbackF) {
+                await callbackF();
             }
             return;
         }
 
         try {
-            var YTDLPData = await this.is_YTdlp_url(inp_url);
-            if (YTDLPData) {
-                title_str = YTDLPData.fulltitle;
-                video_sec = YTDLPData.duration;
-                embed_thumbnail = YTDLPData.thumbnail;
-                uploader_str = YTDLPData.uploader;
-                var is_LIVE = YTDLPData.is_live;
-
-                /* var data = await ytdl.getBasicInfo(inp_url, {
-                     requestOptions: {
-                         headers: {
-                             cookie: YT_COOKIE,
-                             // Optional. If not given, ytdl-core will try to find it.
-                             // You can find this by going to a video's watch page, viewing the source,
-                             // and searching for "ID_TOKEN".
-                             // 'x-youtube-identity-token': 1324,
-                         },
-                     },
-                 });
-                 title_str = data.videoDetails.title;
-                 video_sec = data.videoDetails.lengthSeconds;
-                 embed_thumbnail = data.videoDetails.thumbnails[3].url;
-                 uploader_str = data.videoDetails.author.name.toString();
-                 var is_LIVE = data.videoDetails.liveBroadcastDetails && data.videoDetails.liveBroadcastDetails.isLiveNow;
-                 */
-                if (is_LIVE) {
-                    time_str = "LIVE";
-                } else {
-                    time_str = (video_sec - (video_sec % 60)) / 60 + ":" +
-                        (video_sec % 60).toString().padStart(2, '0');
+            if (track.source === TRACK_SOURCE_LABELS.YTDLP) {
+                // UI refresh should never re-query live tracks; only hydrate missing non-live metadata once
+                if (!track.hydrated && !track.isLive) {
+                    await this.refreshYtDlpTrack(track);
+                }
+            } else if (track.source === TRACK_SOURCE_LABELS.GDRIVE) {
+                await this.hydrateGDriveTrack(track);
+                if (track.duration === null) {
+                    const gdId = track.gdId || track.url.split("/")[5];
+                    const sendURL = "https://drive.google.com/uc?export=open&confirm=yTib&id=" + gdId;
+                    await this.probeTrackDuration(track, sendURL);
                 }
             } else {
-                var sendURL = inp_url;
-                if (await (this.is_GD_url(inp_url))) {
-                    var GD_ID = inp_url.split("/")[5];
-                    sendURL = "https://drive.google.com/uc?export=open&confirm=yTib&id=" + GD_ID;
-                    var result = await Meta.parser(inp_url);
-                    //console.log(result);
-                    if (result.meta.title) {
-                        title_str = result.meta.title;
-                    }
-                    if (result.og.site_name) {
-                        uploader_str = result.og.site_name;
-                    }
-                } else {
-                    title_str = inp_url.split("/").pop();
-                    inp_url = "https://www.google.com"
+                // local track: probe duration once and cache
+                if (track.duration === null) {
+                    await this.probeTrackDuration(track, track.url);
                 }
-                await new Promise((resolve, reject) => {
-                    fluentffmpeg.ffprobe(sendURL, function (err, probeData) {
-                        if (err) {
-                            resolve();
-                        }
-                        video_sec = probeData.format.duration % 60;
-                        time_str = (probeData.format.duration - video_sec) / 60 + ":" +
-                            parseInt(video_sec).toString();
-                        resolve();
-                    })
-                })
             }
 
-            var output_embed = new EmbedBuilder()
-                .setColor('#7C183D')
-                .setTitle(title_str)
-                .setURL(inp_url)
-                .setAuthor({ name: embed_author_str })
-                //.setDescription('Nowplaying')
-                .addFields([
-                    { name: 'Uploader', value: uploader_str },
-                    { name: 'Time', value: time_str },
-                ])
-                //.setImage('attachment://disgust.png')
-                .setTimestamp()
-            //.setFooter('Some footer text here', 'https://i.imgur.com/wSTFkRM.png');
-            if (embed_thumbnail) {
-                output_embed.setThumbnail(embed_thumbnail)
+            const output_embed = track.toEmbed(embed_author_str);
+
+            if (embed_author_str === "Nowplaying") {
+                const presenceUrl = track.getHttpUrl()
+                    || "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+                this.client.user.setPresence({
+                    activities: [{
+                        name: track.title || track.url,
+                        type: 1,
+                        url: presenceUrl
+                    }]
+                });
             }
-            this.client.user.setPresence({
-                activities: [{
-                    name: title_str,
-                    type: 1,
-                    url: inp_url
-                }]
-            });
+
             if (callbackF) {
                 await callbackF();
             }
@@ -905,9 +1063,12 @@ class discord_music {
                     this.delete_np_embed();
                     this.np_embed = msg;
                 }
-            }).catch(console.error);;
+            }).catch(console.error);
         } catch (error) {
             console.error('send_info_embed func error:', error);
+            if (callbackF) {
+                await callbackF();
+            }
         }
 
     }
@@ -1008,45 +1169,45 @@ class discord_music {
             this.last_interaction = interaction;
         }
 
-        var inp_url = interaction.fields.getTextInputValue('add_url_str').toString();
+        var inp_url = interaction.fields.getTextInputValue('add_url_str').toString().trim();
 
-        var ytDlp_data = await this.is_YTdlp_url(inp_url);
-        var GD_ID = inp_url.split("/")[5];
         try {
+            var GD_ID = inp_url.split("/")[5];
+            var gdMeta = null;
+            var ytDlp_data = null;
+
+            if (inp_url.startsWith("https://drive.google.com/file/d/")) {
+                gdMeta = await this.fetchGdMeta(inp_url);
+            } else if (inp_url.startsWith("http")) {
+                ytDlp_data = await this.is_YTdlp_url(inp_url);
+            }
 
             //fetch video
             //yt-dlp works, determine playlist or not
             if (ytDlp_data) {
                 if (ytDlp_data._type === 'playlist') {
-
-                    console.log(`✅ 成功辨識為播放清單，標題為: "${ytDlp_data.title}"，共有 ${ytDlp_data.entries.length} 部影片。`);
-                    // 將 entries 內的影片資料轉換為網址陣列
-                    var urlsArray = ytDlp_data.entries.map(entry => {
-                        return entry.url || entry.webpage_url || `https://www.youtube.com/watch?v=${entry.id}`;
-                    });
-                    interaction.channel.send((urlsArray.length) + ' songs adding to list' + `\`\`\`${inp_url}\`\`\``)
-                    for (let index = 0; index < urlsArray.length; index++) {
-                        this.queue.push(urlsArray[index]);
+                    const entries = Array.isArray(ytDlp_data.entries) ? ytDlp_data.entries.filter(Boolean) : [];
+                    console.log(`✅ 成功辨識為播放清單，標題為: "${ytDlp_data.title}"，共有 ${entries.length} 部影片。`);
+                    interaction.channel.send((entries.length) + ' songs adding to list' + `\`\`\`${inp_url}\`\`\``);
+                    for (let index = 0; index < entries.length; index++) {
+                        this.queue.push(Track.fromYtDlp(entries[index], '', false));
                     }
-                } else if (ytDlp_data._type === 'video') {
-                    await this.queue.push(inp_url);
-                    interaction.channel.send('1 song adding to list' + `\`\`\`${inp_url}\`\`\``)
+                } else if (ytDlp_data._type === 'video' || ytDlp_data.id) {
+                    this.queue.push(Track.fromYtDlp(ytDlp_data, inp_url, true));
+                    interaction.channel.send('1 song adding to list' + `\`\`\`${inp_url}\`\`\``);
                 } else {
-                    interaction.channel.send('Unknown ytdlp format:' + `\`\`\`${ytDlp_data._type}\`\`\``)
+                    interaction.channel.send('Unknown ytdlp format:' + `\`\`\`${ytDlp_data._type}\`\`\``);
                 }
-
-
-
-            } else if ((await this.is_GD_url(inp_url))) {
-                inp_url = "https://drive.google.com/file/d/" + GD_ID;
-                await this.queue.push(inp_url);
-                interaction.channel.send('adding GD link to list' + `\`\`\`${inp_url}\`\`\``)
-            } else if ((await this.is_local_url_avaliabe(inp_url)) &&
-                this.urlFilterByFileName(authed_user_id, interaction.user.id).length != 0) {
-                this.fetch_cache_files(this.format_local_absolute_url(inp_url), true)
-                interaction.channel.send('adding local link to list')
+            } else if (gdMeta) {
+                const gdUrl = "https://drive.google.com/file/d/" + GD_ID;
+                this.queue.push(Track.fromGDrive(gdUrl, GD_ID, gdMeta));
+                interaction.channel.send('adding GD link to list' + `\`\`\`${gdUrl}\`\`\``);
+            } else if ((await this.is_local_url_availabe(inp_url)) &&
+                isAuthedUser(interaction)) {
+                this.fetch_cache_files(this.format_local_absolute_url(inp_url), true);
+                interaction.channel.send('adding local link to list');
             } else if (this.urlFilterByFileName(this.cached_file, inp_url).length != 0) {
-                interaction.channel.send('adding local cache to list' + `\`\`\`${inp_url}\`\`\``)
+                interaction.channel.send('adding local cache to list' + `\`\`\`${inp_url}\`\`\``);
                 this.fetch_cache_files(this.urlFilterByFileName(this.cached_file, inp_url)[0], true);
             } else {
                 interaction.channel.send('link not avaliable' + `\`\`\`${inp_url}\`\`\``);
@@ -1070,14 +1231,23 @@ class discord_music {
     //play yt stuff,modified using fluent ffmpeg,might call join_channel function
     /**
      * 
-     * @param {String} url 
+     * @param {Object|String} trackOrUrl 
      * @param {Boolean|Number} begin_t 
      * @param {import('discord.js').Interaction|Message} args 
      * @param {Boolean} forceD 
+     * @param {Boolean} [skipLiveRefresh=false]
      */
-    async play_url(url, begin_t, args, forceD) {
+    async play_url(trackOrUrl, begin_t, args, forceD, skipLiveRefresh = false) {
+        const track = this.normalizeTrack(trackOrUrl);
+        if (!track) {
+            this.next_song(true, this.popQueue());
+            return;
+        }
 
-        //preprocessing
+        const requestId = ++this.playYTRequestId;
+        this.stopActiveDownloadBar();
+
+        //preprocessing (only aborts live stream; background cache downloads keep finishing into cache)
         try {
             this.player.stop(true);
             this.YTDLPAbortController.abort("STOP");
@@ -1087,70 +1257,63 @@ class discord_music {
         if (this.audio_streamLV) {
             this.audio_streamLV = undefined;
         }
-        console.log(url + " TS:" + Date.now() + "\nBT:" + begin_t + "\nForce:" + forceD);
+        console.log(track.url + " TS:" + Date.now() + "\nBT:" + begin_t + "\nForce:" + forceD);
 
         if ((!this.discordConnections.length)) {
             this.join_channel(args);
         }
-        var YTDLPData = await this.is_YTdlp_url(url);
-        if (YTDLPData) {
-            this.play_YT_url(YTDLPData, begin_t, forceD);
-        } else if (await (this.is_GD_url(url))) {
-            this.play_GD_url(url, begin_t, forceD);
+
+        if (track.source === TRACK_SOURCE_LABELS.YTDLP) {
+            // Hydrate if missing essential metadata, or re-check live tracks (TTL = 0) unless just refreshed by next_song
+            if (!track.hydrated || (track.isLive && !skipLiveRefresh)) {
+                const ok = await this.refreshYtDlpTrack(track);
+                if (requestId !== this.playYTRequestId) {
+                    return;
+                }
+                if (!ok) {
+                    console.log("[Skipping]Can't refresh YT URL:" + track.url);
+                    this.next_song(true, this.popQueue());
+                    return;
+                }
+            }
+            this.play_YT_url(track, begin_t, forceD, false, requestId);
+        } else if (track.source === TRACK_SOURCE_LABELS.GDRIVE) {
+            this.play_GD_url(track, begin_t, forceD);
         } else {
-            this.play_local_url(url, begin_t);
+            this.play_local_url(track.url, begin_t);
         }
+
         if ((!this.discordConnections.length)) {
             this.join_channel(args);
         }
     }
 
     //#region web urls
-    async play_YT_url(YTDLPData, begin_t, force_download, fileDead) {
+    async play_YT_url(track, begin_t, force_download, fileDead, requestId = this.playYTRequestId) {
 
         try {
-            //YTDLP
-            //use old method to prevent lost info
-            /*var data = await ytDlpWrap.getVideoInfo([
-                url,
-                '--js-runtimes',
-                'node',
-                '--cookies',
-                './cookies.txt',
-                "--simulate"]);*/
-            var isLIVE = YTDLPData.is_live;
-            var duration = YTDLPData.duration;
-            var videoTitle = YTDLPData.fulltitle;
-            var url = YTDLPData.original_url;
-            //YTDL
-            /*var data = await ytdl.getInfo(url, {
-                requestOptions: {
-                    headers: {
-                        cookie: YT_COOKIE,
-                    },
-                },
-            });
-            var isLIVE = data.videoDetails.liveBroadcastDetails && data.videoDetails.liveBroadcastDetails.isLiveNow;
-            var duration = data.videoDetails.lengthSeconds;
-            var videoTitle = data.videoDetails.title;*/
+            var isLIVE = Boolean(track.isLive ?? track.is_live);
+            var duration = track.duration;
+            var videoTitle = track.title || track.fulltitle || track.url;
+            var displayId = track.displayId || track.display_id || track.id || "unknown";
+            var url = track.url || track.original_url;
+
             if (isLIVE) {
                 console.log("YT Live video");
                 //YTDLP are more stable for live videos
 
                 this.audio_streamLV = this.createYTDLPStream(url);
 
-                this.playAudioResauce(this.wrapStreamToResauce(this.audio_streamLV, false));
+                this.playAudioResauce(await this.wrapStreamToResauce(this.audio_streamLV, false));
             } else {
 
-                if (begin_t && duration <= Math.ceil(begin_t / 1000)) {
+                if (begin_t && duration && duration <= Math.ceil(begin_t / 1000)) {
                     this.next_song(true);
                 } else {
                     if (YTCache) {
-                        //YTDL
-                        //var file_name = videoTitle + "[" + data.videoDetails.videoId + "]" + ".webm";
-                        //YTDLP
-                        var file_name = /*String(this.nowplaying + 1).padStart(3, '0') + "." +*/ videoTitle + "[" + YTDLPData.display_id + "]";
-                        file_name = file_name.replace(/\:|\/|\\|\||\"|\*|\<|\>|\?/g, "");
+                        var file_name = track instanceof Track
+                            ? track.getSafeCacheName()
+                            : (videoTitle + "[" + displayId + "]").replace(/\:|\/|\\|\||\"|\*|\<|\>|\?/g, "");
                         var YTTempUrl = this.format_local_absolute_url(path.join(music_temp_dir, "YTTemp/"))
                         var file_url = this.format_local_absolute_url(path.join(YTTempUrl, file_name + ".webm"));
                         if (OPUSDownload) {
@@ -1159,111 +1322,129 @@ class discord_music {
                         var fileUrlWithoutFormat = this.format_local_absolute_url(path.join(YTTempUrl, file_name));
 
                         this.fileUrlCreateIfNotExist(YTTempUrl);
-                        if (fileDead || !this.is_local_url_avaliabe(file_url)) {
-                            console.log("Downloading:" + file_name)
-                            try {
-                                this.last_at_channel.send("Downloading YT video:" + videoTitle);
-                            } catch (error) {
+                        if (fileDead || this.activeDownloads.has(file_url) || !this.is_local_url_availabe(file_url)) {
+                            let downloadPromise = this.activeDownloads.get(file_url);
+                            if (downloadPromise) {
+                                console.log("Waiting for in-progress background download:" + file_name);
+                            } else {
+                                console.log("Downloading:" + file_name);
+                                try {
+                                    this.last_at_channel.send("Downloading YT video:" + videoTitle);
+                                } catch (error) {
 
-                            }
-
-                            const bar1 = new cliProgress.SingleBar({
-                                format: ('|{bar}|{percentage}% | ETA: {eta}s | {value}/{total}')
-                            }, cliProgress.Presets.shades_grey);
-                            bar1.start(100, 0);
-
-                            var ytdlpOptions = [
-                                url,
-                                '--js-runtimes',
-                                'node',
-                                '--cookies',
-                                './cookies.txt',
-                                '--recode-video',
-                                'webm',
-                                //'--embed-thumbnail',
-                                '-f',
-                                'bestaudio[acodec=opus]/bestaudio[ext=aac]/bestaudio/best',
-                                '-o',
-                                file_url,
-                            ];
-                            if (OPUSDownload) {
-                                ytdlpOptions = [
-                                    url,
-                                    '--js-runtimes',
-                                    'node',
-                                    '--cookies',
-                                    './cookies.txt',
-                                    '--recode-video',
-                                    'opus',
-                                    '--embed-thumbnail',
-                                    '-f',
-                                    'bestaudio[acodec=opus]/bestaudio[ext=aac]/bestaudio/best',
-                                    '-o',
-                                    fileUrlWithoutFormat
-                                ];
-                            }
-                            var ytDlpEventEmitter = ytDlpWrap
-                                .exec(ytdlpOptions)
-                                .on('progress', (progress) => {
-                                    bar1.update(progress.percent);
-                                    bar1.updateETA(progress.eta)
-                                    //console.log(progress.percent, progress.totalSize, progress.currentSpeed, progress.eta)
                                 }
 
-                                )
-                                .on('ytDlpEvent', (eventType, eventData) => {
-                                    //    console.log(eventType, eventData)
-                                })
-                                .on('error', (error) => {
-                                    bar1.stop();
-                                    console.log("Can't download YT Video:" + error);
-                                    this.next_song(true);
-                                }).on('close', () => {
-                                    bar1.stop();
-                                    try {
-                                        this.playNewCachedYTLocalFile(file_url, begin_t);
-                                        if (!this.cached_file.find(funcUrl => funcUrl == file_url)) {
-                                            this.cached_file.push(file_url);
+                                const bar1 = new cliProgress.SingleBar({
+                                    format: ('|{bar}|{percentage}% | ETA: {eta}s | {value}/{total}')
+                                }, cliProgress.Presets.shades_grey);
+                                bar1.start(100, 0);
+
+                                let barStopped = false;
+                                const stopBar = () => {
+                                    if (!barStopped) {
+                                        barStopped = true;
+                                        bar1.stop();
+                                        if (this.activeDownloadBarStop === stopBar) {
+                                            this.activeDownloadBarStop = null;
                                         }
-                                    } catch (error) {
-                                        console.log(error)
-                                        //don't need it because player will handle it
                                     }
+                                };
+                                this.activeDownloadBarStop = stopBar;
+
+                                const baseYtDlpOptions = [
+                                    url,
+                                    ...YTDLP_BASE_ARGS,
+                                    ...YTDLP_AUDIO_FORMAT_ARGS,
+                                ];
+                                // Use -x --audio-format opus so native Opus streams remux in seconds instead of full re-encoding
+                                const ytdlpOptions = OPUSDownload
+                                    ? [...baseYtDlpOptions, '-x', '--audio-format', 'opus', '--embed-thumbnail', '-o', fileUrlWithoutFormat]
+                                    : [...baseYtDlpOptions, '--recode-video', 'webm', '-o', file_url];
+
+                                downloadPromise = new Promise((resolve) => {
+                                    let settled = false;
+                                    const finish = (ok) => {
+                                        if (settled) return;
+                                        settled = true;
+                                        stopBar();
+                                        this.activeDownloads.delete(file_url);
+                                        resolve(ok);
+                                    };
+
+                                    ytDlpWrap
+                                        .exec(ytdlpOptions)
+                                        .on('progress', (progress) => {
+                                            if (!barStopped) {
+                                                bar1.update(progress.percent);
+                                                bar1.updateETA(progress.eta);
+                                            }
+                                        })
+                                        .on('ytDlpEvent', (eventType, eventData) => {
+                                            if (eventType === 'ExtractAudio' || eventType === 'EmbedThumbnail' || eventType === 'VideoConvertor') {
+                                                stopBar();
+                                                if (requestId === this.playYTRequestId) {
+                                                    console.log(`[yt-dlp ${eventType}]${eventData}`);
+                                                }
+                                            }
+                                        })
+                                        .on('error', (error) => {
+                                            console.log("Can't download YT Video:" + error);
+                                            finish(false);
+                                        })
+                                        .on('close', (code) => {
+                                            if (typeof code === 'number' && code !== 0) {
+                                                finish(false);
+                                                return;
+                                            }
+                                            if (!this.cached_file.includes(file_url)) {
+                                                this.cached_file.push(file_url);
+                                            }
+                                            finish(true);
+                                        });
                                 });
+                                this.activeDownloads.set(file_url, downloadPromise);
+                            }
+
+                            const downloadOk = await downloadPromise;
+                            // Anti-hijack: if user pressed Stop or Skip to another track, only cache silently
+                            if (requestId !== this.playYTRequestId) {
+                                console.log(downloadOk
+                                    ? `Background download cached:${file_name}`
+                                    : `Background download failed:${file_name}`);
+                                return;
+                            }
+                            if (!downloadOk) {
+                                this.next_song(true);
+                                return;
+                            }
+                            try {
+                                await this.play_local_stream(file_url, begin_t);
+                            } catch (error) {
+                                console.log(error);
+                                //don't need it because player will handle it
+                            }
 
                         } else {
                             try {
-                                this.playNewCachedYTLocalFile(file_url, begin_t);
+                                await this.play_local_stream(file_url, begin_t);
                             } catch (error) {
-                                this.play_YT_url(YTDLPData, begin_t, true, true);
+                                this.play_YT_url(track, begin_t, true, true, requestId);
                             }
                         }
 
                     } else {
-                        //YTDLP
-
-                        //var audio_stream = this.createYTDLPStream(url);
-
-
-                        //ytdl
                         var audio_stream = ytdl(url, {
                             filter: "audioonly",
-                            //liveBuffer: 2000,
                             highWaterMark: 16384,
                             dlChunkSize: 65536,
                             quality: 'highestaudio',
-                            //begin: BT,
                             requestOptions: {
                                 headers: {
                                     cookie: YT_COOKIE,
-                                    // Optional. If not given, ytdl-core will try to find it.
-                                    // You can find this by going to a video's watch page, viewing the source,
-                                    // and searching for "ID_TOKEN".
-                                    // 'x-youtube-identity-token': 1324,
                                 },
                             },
                         });
-                        this.playAudioResauce(this.wrapStreamToResauce(audio_stream, begin_t));
+                        this.playAudioResauce(await this.wrapStreamToResauce(audio_stream, begin_t));
                     }
                 }
             }
@@ -1274,26 +1455,12 @@ class discord_music {
         }
     }
 
-    playNewCachedYTLocalFile(file_url, begin_t) {
-        try {
-            if (begin_t) {
-                this.play_local_stream(file_url, begin_t);
-            } else {
-                this.play_local_stream(file_url);
-            }
-
-        } catch (error) {
-            try {
-                this.play_local_stream(file_url, begin_t);
-            } catch (error2) {
-                throw error + error2
-            }
-        }
-    }
-
-    async play_GD_url(url, begin_t, force_download) {
-        var GD_ID = url.split("/")[5];
-        var file_name = (await Meta.parser(url)).og.title.toString().replace(/\:|\/|\\|\||\"|\*|\<|\>|\?/g, "");
+    async play_GD_url(trackOrUrl, begin_t, force_download) {
+        const track = this.normalizeTrack(trackOrUrl);
+        const url = track.url;
+        var GD_ID = track.gdId || url.split("/")[5];
+        await this.hydrateGDriveTrack(track);
+        var file_name = track.title.toString().replace(/\:|\/|\\|\||\"|\*|\<|\>|\?/g, "");
         var file_url = this.format_local_absolute_url(path.join(music_temp_dir, file_name));
         this.fileUrlCreateIfNotExist(music_temp_dir);
         var search_cache = this.urlFilterByFileName(this.cached_file, file_name);
@@ -1331,12 +1498,12 @@ class discord_music {
                         this.next_song(true, this.popQueue());
                     });
                     // 'end' will be triggered once when there is no more data available
-                    response.on("end", () => {
+                    response.on("end", async () => {
                         bar1.stop();
                         console.log('Reached end of stream.');
                         this.cached_file.push(file_url);
                         try {
-                            this.play_local_stream(file_url, begin_t);
+                            await this.play_local_stream(file_url, begin_t);
                         } catch (error) {
                             console.log("[Skipping]playing local stream err", error)
                             this.next_song(true, this.popQueue());
@@ -1349,9 +1516,9 @@ class discord_music {
         } else {
             console.log("Cache searched when trying to play GD url" + search_cache);
             try {
-                this.play_local_stream_array(search_cache);
+                await this.play_local_stream_array(search_cache);
             } catch (error) {
-                this.play_GD_url(url, begin_t, true);
+                this.play_GD_url(track, begin_t, true);
             }
         }
     }
@@ -1360,9 +1527,9 @@ class discord_music {
 
     //#region local url and stream
 
-    play_local_url(url, begin_t) {
+    async play_local_url(url, begin_t) {
         try {
-            this.play_local_stream(url, begin_t);
+            await this.play_local_stream(url, begin_t);
         } catch (error) {
             console.log("[Skipping]Can't play local url")
             console.log(error);
@@ -1371,13 +1538,13 @@ class discord_music {
     }
 
     //It will try to play the file(s) in the array until success
-    play_local_stream_array(file_array) {
+    async play_local_stream_array(file_array) {
         if (file_array.length == 0) {
             throw "PLSA_ERR";
         } else {
             var target = file_array.pop();
             try {
-                this.play_local_stream(target);
+                await this.play_local_stream(target);
             } catch (error) {
                 //when the file url got error
 
@@ -1392,7 +1559,7 @@ class discord_music {
                 }
                 //try to fetch remain urls
                 try {
-                    this.play_local_stream_array(file_array);
+                    await this.play_local_stream_array(file_array);
                 } catch (error) {
                     throw error;
                 }
@@ -1400,13 +1567,13 @@ class discord_music {
         }
     }
 
-    play_local_stream(res, begin_t) {
+    async play_local_stream(res, begin_t) {
         console.log("tring to play local url:", res);
         try {
-            if (!this.is_local_url_avaliabe(res)) {
+            if (!this.is_local_url_availabe(res)) {
                 throw "File is dead";
             }
-            this.playAudioResauce(this.wrapStreamToResauce(fs.createReadStream(res), begin_t));
+            this.playAudioResauce(await this.wrapStreamToResauce(fs.createReadStream(res), begin_t, res));
         } catch (error) {
             throw error;
         }
@@ -1419,7 +1586,6 @@ class discord_music {
             this.processing_next_song = false;
         } catch (error) {
             console.log("PSP_ERR" + error);
-            this.playAudioResauce(audioResauce);
         }
         return;
     }
@@ -1439,7 +1605,7 @@ class discord_music {
 
         initPlayer.on('error', (error) => {
             if (this.handling_vc_err) {
-                console.log("[Skipping]Can't play URL:" + this.queue[this.nowplaying])
+                console.log("[Skipping]Can't play URL:" + (this.queue[this.nowplaying]?.url ?? this.queue[this.nowplaying]))
                 console.log(error);
                 this.handling_vc_err = false;
                 this.next_song(true, this.popQueue());
@@ -1474,20 +1640,22 @@ class discord_music {
         } catch (error) {
 
         }
-        this.YTDLPAbortController = new AbortController();
+        const controller = new AbortController();
+        this.YTDLPAbortController = controller;
         return ytDlpWrap.execStream(
             [
-                '--js-runtimes',
-                'node',
+                ...YTDLP_BASE_ARGS,
                 '--no-live-from-start',
-                '--cookies',
-                './cookies.txt',
-                '-f',
-                'bestaudio[acodec=opus]/bestaudio[ext=aac]/bestaudio/best',
+                ...YTDLP_AUDIO_FORMAT_ARGS,
                 url
             ], {},
-            this.YTDLPAbortController.signal
-        ).on("error", (e) => { console.log("YTDLPLiveErr") });
+            controller.signal
+        ).on("error", (e) => {
+            if (controller.signal.aborted) {
+                return;
+            }
+            console.log("YTDLPLiveErr");
+        });
     }
 
 
@@ -1498,82 +1666,48 @@ class discord_music {
     /**
      * 
      * @param {String} url 
-     * @returns {Boolean}
+     * @returns {Promise<Object|Boolean>}
      */
-    is_YT_live_url(url) {
-        return new Promise(async (resolve, reject) => {
-            try {
-                //YTDLP
-                var data = await this.is_YTdlp_url(url);
-                if (data) {
-                    resolve(data.is_live);
-
-                    //YTDL
-                    /*var data = await ytdl.getBasicInfo(url, {
-                        requestOptions: {
-                            headers: {
-                                cookie: YT_COOKIE,
-                            },
-                        },
-                    });*/
-                    resolve(data.videoDetails.liveBroadcastDetails && data.videoDetails.liveBroadcastDetails.isLiveNow);
-                }
-            } catch (error) {
-                reject("is_YT_live_urlREJECT" + error);
-            }
-            resolve(false);
-        });
-    }
-
-    /**
-     * 
-     * @param {String} url 
-     * @returns {Boolean}
-     */
-    is_YTdlp_url(url) {
-        return new Promise(async (resolve, reject) => {
-            if (!url.startsWith("http")) {
-                resolve(false);
-                return;//exit promise
-            }
-            try {
-                var data = await ytDlpWrap.execPromise([
-                    url,
-                    '--flat-playlist',
-                    '-J',
-                    '--js-runtimes',
-                    'node',
-                    '--cookies',
-                    './cookies.txt',
-                    "--simulate"
-                ]);
-                // 將回傳的字串解析為 JSON 物件
-                const info = JSON.parse(data);
-                resolve(info);
-            }
-            catch (error) {
-                console.log("Something is wrong when getting YTDLP info:" + error);
-                //console.log(error);
-                resolve(false);
-            }
-            resolve(false);//default return value
-        });
-    }
-
-    /**
-     * 
-     * @param {Strin} url 
-     * @returns {Boolean}
-     */
-    async is_GD_url(url = "") {
-        if (url.startsWith("https://drive.google.com/file/d/")) {
-            var result = await Meta.parser(url);
-            var file = result.og.title;
-            if (this.is_file_type_avaliable(file)) {
-                return true;
-            }
+    async is_YTdlp_url(url) {
+        if (!url || typeof url !== 'string' || !url.startsWith("http")) {
+            return false;
         }
-        return false;
+        try {
+            var data = await ytDlpWrap.execPromise([
+                '--flat-playlist',
+                '-J',
+                ...YTDLP_BASE_ARGS,
+                '--simulate',
+                '--',
+                url
+            ]);
+            // 將回傳的字串解析為 JSON 物件
+            return JSON.parse(data);
+        } catch (error) {
+            console.log("Something is wrong when getting YTDLP info:" + error);
+            return false;
+        }
+    }
+
+    /**
+     * Fetch Google Drive page metadata once and validate audio file extension.
+     * @param {String} url
+     * @returns {Promise<Object|null>}
+     */
+    async fetchGdMeta(url = "") {
+        if (!url || !url.startsWith("https://drive.google.com/file/d/")) {
+            return null;
+        }
+        try {
+            const result = await Meta.parser(url);
+            const file = result?.og?.title || "";
+            if (file && this.is_file_type_avaliable(file)) {
+                return result;
+            }
+        } catch (error) {
+            console.log("GD Meta parse error:" + error);
+        }
+        return null;
     }
 
     /**
@@ -1582,12 +1716,8 @@ class discord_music {
      * @returns {Boolean}
      */
     is_file_type_avaliable(str) {
-        var type = str.split(".").pop()
-        var searched_fromat = this.urlFilterByFileName(["mp3", "wav", "flac", "webm", "mp4", "mkv", "opus"], type);
-        if (searched_fromat.length != 0) {
-            return true;
-        }
-        return false;
+        const ext = str?.split(".").pop()?.toLowerCase();
+        return Boolean(ext && ALLOWED_AUDIO_EXTS.has(ext));
     }
 
     /**
@@ -1595,7 +1725,7 @@ class discord_music {
      * @param {String} url 
      * @returns {Boolean}
      */
-    is_local_url_avaliabe(url) {
+    is_local_url_availabe(url) {
         try {
             fs.statSync(url);
             return true;
@@ -1620,26 +1750,16 @@ class discord_music {
                 // Print folder name
                 //  console.log("\n[" + dir + "]");
                 files.forEach((file) => {
-                    // Print file name
-                    //console.log(file);
-                    var file_full_path = path.join(dir, file);
-                    ((file_full_path) => {
-                        // Get file stat
-                        fs.stat(file_full_path, (err, stats) => {
-                            if (!err) {
-                                if (stats.isDirectory()) {
-                                    this.fetch_cache_files(file_full_path, is_add_to_pl);
-                                } else {
-                                    //is file
-                                    this.cache_queue_io(file_full_path, is_add_to_pl);
-                                }
-
+                    const file_full_path = path.join(dir, file);
+                    fs.stat(file_full_path, (statErr, stats) => {
+                        if (!statErr) {
+                            if (stats.isDirectory()) {
+                                this.fetch_cache_files(file_full_path, is_add_to_pl);
+                            } else {
+                                this.cache_queue_io(file_full_path, is_add_to_pl);
                             }
-                        });
-                    })(file_full_path);
-
-
-
+                        }
+                    });
                 });
             } else {
                 //dir might be the file
@@ -1660,12 +1780,12 @@ class discord_music {
             if (!err && stats.isFile() && this.is_file_type_avaliable(file_full_path)) {
                 //if file not in cache and absolute url not in the list
                 if (this.urlFilterByFileName(this.cached_file, file_full_path).length == 0 &&
-                    this.remove_item_in_array(this.cached_file, file_full_path).length == this.cached_file.length) {
+                    !this.cached_file.includes(file_full_path)) {
                     //console.log("file fetched:", file_full_path);
                     this.cached_file.push(this.format_local_absolute_url(file_full_path));
                 }
                 if (is_add_to_pl) {
-                    this.queue.push(file_full_path);
+                    this.queue.push(Track.fromLocal(file_full_path));
                 }
 
             }
@@ -1741,27 +1861,7 @@ class discord_music {
      * @returns {String}
      */
     format_local_absolute_url(url) {
-
-        url = path.resolve(url);
-
-        var url_element = url.split(":");
-        if (url_element.length > 1) {
-            url_element[0] = url_element[0].toLowerCase();
-            url = url_element.shift();
-            url_element.forEach(element => {
-                url = url + ":" + element;
-            });
-        } else {
-            url = url_element.shift();
-        }
-
-
-        url_element = url.split("\\");
-        url = url_element.shift();
-        url_element.forEach(element => {
-            url = url + "/" + element;
-        });
-        return url;
+        return path.resolve(url).replace(/\\/g, '/').replace(/^[A-Z]:/, (m) => m.toLowerCase());
     }
 
     /**
@@ -1779,29 +1879,72 @@ class discord_music {
 
     //#region objAndCommandWarpers
     /**
-     * 
-     * @param {Transform}stream
-     * @param {Number|Boolean}BT
-     * @returns {AudioResource}
+     * Wrap an audio/video stream into MPEG-TS:
+     * - Live streams & video files preserve their native video track for VLC.
+     * - Audio-only tracks loop their cover at low 2fps (-shortest) so PCR stays continuous on PID 0x100.
+     * - Uses a Transform tap to preserve Node.js backpressure, 188-byte TS alignment, and monotonic PCR tracking.
+     * @param {import('stream').Readable} stream
+     * @param {Number|Boolean} [BT=false]
+     * @param {String|null} [localFilePath=null]
+     * @returns {Promise<AudioResource>}
      */
-    wrapStreamToResauce(stream, BT = false) {
+    async wrapStreamToResauce(stream, BT = false, localFilePath = null) {
+        let coverFile = null;
         try {
+            const currentTrack = this.normalizeTrack(this.queue[this.nowplaying]);
+            const liveAbortSignal = currentTrack?.isLive ? this.YTDLPAbortController?.signal : null;
+            const hasNativeVideo = Boolean(
+                currentTrack?.isLive || /\.(mp4|mkv)$/i.test(localFilePath || currentTrack?.url || '')
+            );
+
+            if (this.webBroadcaster && !hasNativeVideo) {
+                coverFile = await createTrackCoverFile(currentTrack, localFilePath, defaultCoverImage);
+            }
+
+            if (this.webBroadcaster) {
+                this.webBroadcaster.updateNowPlaying(currentTrack, coverFile?.coverJpeg || null);
+            }
+
             var streamOpt;
-            var ffmpeg_audio_stream_C = fluentffmpeg(stream)
+            var ffmpeg_audio_stream_C = fluentffmpeg(stream);
             var audio_resauce;
             //begin time
             if (BT) {
-
                 console.log("Set BT:" + Math.ceil(BT / 1000));
-                ffmpeg_audio_stream_C.seekInput(Math.ceil(BT / 1000))
+                ffmpeg_audio_stream_C.seekInput(Math.ceil(BT / 1000));
             }
-            ffmpeg_audio_stream_C
-                .toFormat('hls')
-                .audioChannels(2)
-                .audioFrequency(48000)
-                .audioBitrate('1536k');
 
+            if (this.webBroadcaster) {
+                if (!hasNativeVideo && coverFile) {
+                    ffmpeg_audio_stream_C
+                        .input(coverFile.coverPath)
+                        .inputOptions(['-loop', '1', '-framerate', '2']);
+                }
+                ffmpeg_audio_stream_C
+                    .outputOptions(this.webBroadcaster.buildMpegTsOptions({
+                        hasNativeVideo,
+                        hasCoverInput: Boolean(!hasNativeVideo && coverFile),
+                        track: currentTrack,
+                    }))
+                    .audioChannels(2)
+                    .audioFrequency(48000)
+                    .toFormat('mpegts');
+            } else {
+                ffmpeg_audio_stream_C
+                    .outputOptions(['-map', '0:a', ...HIGH_QUALITY_AUDIO_OPTS])
+                    .audioChannels(2)
+                    .audioFrequency(48000)
+                    .toFormat('mpegts');
+            }
+
+            ffmpeg_audio_stream_C.on("end", () => {
+                coverFile?.cleanup();
+            });
             ffmpeg_audio_stream_C.on("error", (error) => {
+                coverFile?.cleanup();
+                if (liveAbortSignal?.aborted) {
+                    return;
+                }
                 this.handling_vc_err = true;
                 console.log("ffmpegErr" + error);
                 if (error.outputStreamError) {
@@ -1820,18 +1963,22 @@ class discord_music {
                 this.playingErrorHandling(audio_resauce, error);
             });
             streamOpt = ffmpeg_audio_stream_C.pipe();
-            //pass data to http server
-            if (webAwakeLock) {
-                streamOpt.on("data", (chunk) => {
-                    //console.log(chunk.length)
-                    this.webAudioStream._transform(chunk);
-                })
+            streamOpt.once("close", () => {
+                coverFile?.cleanup();
+            });
+
+            // Use broadcaster's Transform tap to preserve backpressure, 188-byte TS alignment, PCR tracking, and web radio feed
+            let resourceStream = streamOpt;
+            if (this.webBroadcaster) {
+                const tapStream = this.webBroadcaster.createTapStream();
+                streamOpt.pipe(tapStream);
                 streamOpt.on("end", () => {
-                    console.log("streamEnd")
-                })
+                    console.log("streamEnd");
+                });
+                resourceStream = tapStream;
             }
             audio_resauce = createAudioResource(
-                streamOpt, { inputType: StreamType.Arbitrary, silencePaddingFrames: 10 }
+                resourceStream, { inputType: StreamType.Arbitrary, silencePaddingFrames: 10 }
             );
 
             audio_resauce.metadata = this.queue[this.nowplaying];
@@ -1847,6 +1994,7 @@ class discord_music {
                 }
             });
         } catch (error) {
+            coverFile?.cleanup();
             console.log("ERRwhenwarp");
             console.log(error)
             throw error;
@@ -1876,39 +2024,87 @@ class discord_music {
         this.fetch_url_to_queue(args);
     }
 
-    async showQueueHandler(args) {
+    buildQueueNavRow(page, totalPages) {
+        return new ActionRowBuilder().addComponents(
+            new ButtonBuilder()
+                .setCustomId(`queue_page:${Math.max(0, page - 1)}:prev`)
+                .setLabel('◀️ Prev')
+                .setStyle(ButtonStyle.Primary)
+                .setDisabled(page <= 0),
+            new ButtonBuilder()
+                .setCustomId('queue_page_info')
+                .setLabel(`Page ${page + 1} / ${totalPages}`)
+                .setStyle(ButtonStyle.Secondary)
+                .setDisabled(true),
+            new ButtonBuilder()
+                .setCustomId(`queue_page:${page + 1}:next`)
+                .setLabel('▶️ Next')
+                .setStyle(ButtonStyle.Primary)
+                .setDisabled(page >= totalPages - 1),
+            new ButtonBuilder()
+                .setCustomId('queue_close')
+                .setLabel('✖️ Close')
+                .setStyle(ButtonStyle.Danger),
+        );
+    }
+
+    buildQueuePagePayload(page = 0) {
+        const nowPlayingTrack = this.normalizeTrack(this.queue[this.nowplaying]);
+        if (this.nowplaying === -1 || !nowPlayingTrack) {
+            return { content: 'No song in playing', embeds: [], components: [] };
+        }
+
+        const pageSize = Math.min(Math.max(Number(show_queue_len) || 5, 1), 9);
+        const startBase = this.nowplaying + 1;
+        const upcomingCount = Math.max(0, this.queue.length - startBase);
+        const totalPages = Math.max(1, Math.ceil(upcomingCount / pageSize));
+        const safePage = Math.min(Math.max(0, Number.isFinite(page) ? page : 0), totalPages - 1);
+        const footerText = upcomingCount > 0
+            ? `Queue: ${this.queue.length} songs | Upcoming: ${upcomingCount} | Page ${safePage + 1}/${totalPages}`
+            : `Queue: ${this.queue.length} songs | No upcoming songs`;
+
+        const npEmbed = nowPlayingTrack.toEmbed(`▶️ Nowplaying (No.${this.nowplaying})`, {
+            color: '#D93860',
+            inlineFields: true,
+            timestamp: false,
+            footerText,
+        });
+        const embeds = [npEmbed];
+        let totalChars = npEmbed.length;
+
+        const sliceStart = startBase + safePage * pageSize;
+        const sliceEnd = Math.min(this.queue.length, sliceStart + pageSize);
+        for (let i = sliceStart; i < sliceEnd; i++) {
+            const track = this.normalizeTrack(this.queue[i]);
+            if (!track) continue;
+            const embed = track.toEmbed(`No.${i}`, { color: '#7C183D', inlineFields: true, timestamp: false });
+            if (totalChars + embed.length > MAX_MESSAGE_EMBEDS_CHARS) break;
+            embeds.push(embed);
+            totalChars += embed.length;
+        }
+
+        return { content: null, embeds, components: [this.buildQueueNavRow(safePage, totalPages)] };
+    }
+
+    async showQueueHandler(args, page = 0) {
+        const payload = this.buildQueuePagePayload(page);
+        if (args?.customId?.startsWith('queue_page:')) {
+            return args.update(payload).catch((err) => console.error('queue page update error:', err));
+        }
+
         this.deleteOldPanel(args);
-        if (this.nowplaying != -1) {
-            await this.send_info_embed(this.queue[this.nowplaying], "Nowplaying is No." + this.nowplaying);
-            if ((this.nowplaying + show_queue_len) <= this.queue.length) {
-                for (let index = this.nowplaying + 1; index < this.nowplaying + show_queue_len; index++) {
-                    await this.send_info_embed(this.queue[index], "No." + (index));
-                }
-            } else {
-                for (let index = this.nowplaying + 1; index < this.queue.length; index++) {
-                    await this.send_info_embed(this.queue[index], "No." + (index));
-                }
-            }
-
-
-        } else {
-            args.channel.send('No song in playing');
+        const targetChannel = args?.channel || this.last_at_channel;
+        try {
+            await targetChannel.send(payload.embeds.length ? payload : (payload.content || 'No song in playing'));
+        } catch (err) {
+            console.error('showQueueHandler error:', err);
         }
         this.send_control_panel(args);
     }
 
     async changeLoopMode(args) {
-
-        if (this.isloop === 2) {
-            this.isloop = 0;
-            args.channel.send({ content: 'Set loop to false' });
-        } else if (this.isloop === 0) {
-            this.isloop = 1;
-            args.channel.send({ content: 'Set loop to single' });
-        } else {
-            this.isloop = 2;
-            args.channel.send({ content: 'Set loop to multiple' });
-        }
+        this.isloop = (this.isloop + 1) % LOOP_MODE_LABELS.length;
+        args.channel.send({ content: `Set loop to ${LOOP_MODE_LABELS[this.isloop]}` });
         this.send_control_panel(args);
     }
 
@@ -1925,9 +2121,16 @@ class discord_music {
      */
     playingErrorHandling(resauce, errorInp, forceD = false) {
 
+        const currentTrack = this.queue[this.nowplaying];
+        const resourceMeta = resauce?.metadata;
+        const isSameTrack = currentTrack instanceof Track
+            ? currentTrack.isSameTrack(resourceMeta)
+            : (currentTrack === resourceMeta
+                || (currentTrack?.url && resourceMeta?.url && currentTrack.url === resourceMeta.url));
+
         if (this.handling_vc_err ||
             this.player.state.status === AudioPlayerStatus.Playing ||
-            this.queue[this.nowplaying] != resauce.metadata) {
+            !isSameTrack) {
             return;
         }
         try {
@@ -1950,14 +2153,14 @@ class discord_music {
                 return;
             }
             if (errorInp == "Error") {
-                console.log(error);
+                console.log(errorInp);
                 throw "Unknowen error"
             }
-            console.log("err handled URL:%s\nTime:%d TS:%s", this.queue[this.nowplaying], this.PBD, Date.now());
+            console.log("err handled URL:%s\nTime:%d TS:%s", currentTrack?.url ?? currentTrack, this.PBD, Date.now());
             if (this.PBD) {
-                this.play_url(this.queue[this.nowplaying], this.PBD, false, forceD);
+                this.play_url(currentTrack, this.PBD, false, forceD);
             } else {
-                this.play_url(this.queue[this.nowplaying], false, false, forceD);
+                this.play_url(currentTrack, false, false, forceD);
             }
 
             //console.error(error);
@@ -1973,5 +2176,7 @@ class discord_music {
 }
 module.exports = {
     //name: 'music_func.js',
-    discord_music
+    discord_music,
+    Track,
+    TRACK_SOURCE_LABELS,
 }

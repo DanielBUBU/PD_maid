@@ -1,7 +1,7 @@
-const { SlashCommandBuilder } = require('@discordjs/builders');
 const { generateDependencyReport } = require('@discordjs/voice');
 
 const {
+    SlashCommandBuilder,
     EmbedBuilder,
 } = require('discord.js');
 
@@ -19,7 +19,7 @@ module.exports = {
                 .setColor('#7C183D')
                 .setTitle(`PONG!!\nDelay :【${networkLatency}】ms\nAPI Delay【${apiLatency}】ms `)
             setTimeout(() => {
-                args.channel.send({ embeds: [exampleEmbed1], ephemeral: true })
+                args.channel.send({ embeds: [exampleEmbed1] })
             }, 2000)
 
 

@@ -536,11 +536,14 @@ class WebStreamBroadcaster {
 
         const proc = spawn(ffmpegPath, [
             '-hide_banner', '-loglevel', 'error',
+            '-probesize', '32768',
+            '-analyzeduration', '500000',
             '-fflags', '+genpts+discardcorrupt',
             '-f', 'mpegts', '-i', 'pipe:0',
             '-vn',
             '-c:a', 'libmp3lame', '-b:a', '320k',
             '-ar', '48000', '-ac', '2',
+            '-flush_packets', '1',
             '-f', 'mp3', 'pipe:1',
         ], { stdio: ['pipe', 'pipe', 'ignore'] });
 

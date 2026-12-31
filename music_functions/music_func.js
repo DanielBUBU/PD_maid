@@ -499,6 +499,17 @@ class discord_music {
     is_sending_panel = false;
     handling_chunk = false;
     cached_file = [];
+    playYTRequestId = 0;
+    /**
+     * In-flight background yt-dlp cache downloads keyed by target file_url (prevents duplicate concurrent writes).
+     * @type {Map<string, Promise<boolean>>}
+     */
+    activeDownloads = new Map();
+    /**
+     * Stop callback for the currently displayed download progress bar (cleared on Stop/Skip).
+     * @type {(() => void)|null}
+     */
+    activeDownloadBarStop = null;
     /**
      * @type {WebStreamBroadcaster|null}
      */
@@ -803,13 +814,30 @@ class discord_music {
         this.webBroadcaster?.clearNowPlaying();
     }
 
+    stopActiveDownloadBar() {
+        if (this.activeDownloadBarStop) {
+            const stopFn = this.activeDownloadBarStop;
+            this.activeDownloadBarStop = null;
+            try { stopFn(); } catch {}
+        }
+    }
+
     clearAll(args) {
+        this.playYTRequestId++;
+        this.stopActiveDownloadBar();
         this.client.user.setPresence(DEFAULT_BOT_PRESENCE);
         try {
-            this.player.stop();
+            this.player.stop(true);
         } catch (error) {
 
         }
+        try {
+            this.YTDLPAbortController?.abort("STOP");
+        } catch (error) {
+
+        }
+        this.processing_next_song = false;
+        this.handling_vc_err = false;
         this.reset_music_parms();
         this.clear_status(true);
         this.send_control_panel(args);
@@ -1216,7 +1244,10 @@ class discord_music {
             return;
         }
 
-        //preprocessing
+        const requestId = ++this.playYTRequestId;
+        this.stopActiveDownloadBar();
+
+        //preprocessing (only aborts live stream; background cache downloads keep finishing into cache)
         try {
             this.player.stop(true);
             this.YTDLPAbortController.abort("STOP");
@@ -1236,13 +1267,16 @@ class discord_music {
             // Hydrate if missing essential metadata, or re-check live tracks (TTL = 0) unless just refreshed by next_song
             if (!track.hydrated || (track.isLive && !skipLiveRefresh)) {
                 const ok = await this.refreshYtDlpTrack(track);
+                if (requestId !== this.playYTRequestId) {
+                    return;
+                }
                 if (!ok) {
                     console.log("[Skipping]Can't refresh YT URL:" + track.url);
                     this.next_song(true, this.popQueue());
                     return;
                 }
             }
-            this.play_YT_url(track, begin_t, forceD);
+            this.play_YT_url(track, begin_t, forceD, false, requestId);
         } else if (track.source === TRACK_SOURCE_LABELS.GDRIVE) {
             this.play_GD_url(track, begin_t, forceD);
         } else {
@@ -1255,7 +1289,7 @@ class discord_music {
     }
 
     //#region web urls
-    async play_YT_url(track, begin_t, force_download, fileDead) {
+    async play_YT_url(track, begin_t, force_download, fileDead, requestId = this.playYTRequestId) {
 
         try {
             var isLIVE = Boolean(track.isLive ?? track.is_live);
@@ -1288,57 +1322,113 @@ class discord_music {
                         var fileUrlWithoutFormat = this.format_local_absolute_url(path.join(YTTempUrl, file_name));
 
                         this.fileUrlCreateIfNotExist(YTTempUrl);
-                        if (fileDead || !this.is_local_url_availabe(file_url)) {
-                            console.log("Downloading:" + file_name)
-                            try {
-                                this.last_at_channel.send("Downloading YT video:" + videoTitle);
-                            } catch (error) {
+                        if (fileDead || this.activeDownloads.has(file_url) || !this.is_local_url_availabe(file_url)) {
+                            let downloadPromise = this.activeDownloads.get(file_url);
+                            if (downloadPromise) {
+                                console.log("Waiting for in-progress background download:" + file_name);
+                            } else {
+                                console.log("Downloading:" + file_name);
+                                try {
+                                    this.last_at_channel.send("Downloading YT video:" + videoTitle);
+                                } catch (error) {
 
+                                }
+
+                                const bar1 = new cliProgress.SingleBar({
+                                    format: ('|{bar}|{percentage}% | ETA: {eta}s | {value}/{total}')
+                                }, cliProgress.Presets.shades_grey);
+                                bar1.start(100, 0);
+
+                                let barStopped = false;
+                                const stopBar = () => {
+                                    if (!barStopped) {
+                                        barStopped = true;
+                                        bar1.stop();
+                                        if (this.activeDownloadBarStop === stopBar) {
+                                            this.activeDownloadBarStop = null;
+                                        }
+                                    }
+                                };
+                                this.activeDownloadBarStop = stopBar;
+
+                                const baseYtDlpOptions = [
+                                    url,
+                                    ...YTDLP_BASE_ARGS,
+                                    ...YTDLP_AUDIO_FORMAT_ARGS,
+                                ];
+                                // Use -x --audio-format opus so native Opus streams remux in seconds instead of full re-encoding
+                                const ytdlpOptions = OPUSDownload
+                                    ? [...baseYtDlpOptions, '-x', '--audio-format', 'opus', '--embed-thumbnail', '-o', fileUrlWithoutFormat]
+                                    : [...baseYtDlpOptions, '--recode-video', 'webm', '-o', file_url];
+
+                                downloadPromise = new Promise((resolve) => {
+                                    let settled = false;
+                                    const finish = (ok) => {
+                                        if (settled) return;
+                                        settled = true;
+                                        stopBar();
+                                        this.activeDownloads.delete(file_url);
+                                        resolve(ok);
+                                    };
+
+                                    ytDlpWrap
+                                        .exec(ytdlpOptions)
+                                        .on('progress', (progress) => {
+                                            if (!barStopped) {
+                                                bar1.update(progress.percent);
+                                                bar1.updateETA(progress.eta);
+                                            }
+                                        })
+                                        .on('ytDlpEvent', (eventType, eventData) => {
+                                            if (eventType === 'ExtractAudio' || eventType === 'EmbedThumbnail' || eventType === 'VideoConvertor') {
+                                                stopBar();
+                                                if (requestId === this.playYTRequestId) {
+                                                    console.log(`[yt-dlp ${eventType}]${eventData}`);
+                                                }
+                                            }
+                                        })
+                                        .on('error', (error) => {
+                                            console.log("Can't download YT Video:" + error);
+                                            finish(false);
+                                        })
+                                        .on('close', (code) => {
+                                            if (typeof code === 'number' && code !== 0) {
+                                                finish(false);
+                                                return;
+                                            }
+                                            if (!this.cached_file.includes(file_url)) {
+                                                this.cached_file.push(file_url);
+                                            }
+                                            finish(true);
+                                        });
+                                });
+                                this.activeDownloads.set(file_url, downloadPromise);
                             }
 
-                            const bar1 = new cliProgress.SingleBar({
-                                format: ('|{bar}|{percentage}% | ETA: {eta}s | {value}/{total}')
-                            }, cliProgress.Presets.shades_grey);
-                            bar1.start(100, 0);
-
-                            const baseYtDlpOptions = [
-                                url,
-                                ...YTDLP_BASE_ARGS,
-                                ...YTDLP_AUDIO_FORMAT_ARGS,
-                            ];
-                            const ytdlpOptions = OPUSDownload
-                                ? [...baseYtDlpOptions, '--recode-video', 'opus', '--embed-thumbnail', '-o', fileUrlWithoutFormat]
-                                : [...baseYtDlpOptions, '--recode-video', 'webm', '-o', file_url];
-                            var ytDlpEventEmitter = ytDlpWrap
-                                .exec(ytdlpOptions)
-                                .on('progress', (progress) => {
-                                    bar1.update(progress.percent);
-                                    bar1.updateETA(progress.eta)
-                                })
-                                .on('ytDlpEvent', (eventType, eventData) => {
-                                })
-                                .on('error', (error) => {
-                                    bar1.stop();
-                                    console.log("Can't download YT Video:" + error);
-                                    this.next_song(true);
-                                }).on('close', async () => {
-                                    bar1.stop();
-                                    try {
-                                        await this.play_local_stream(file_url, begin_t);
-                                        if (!this.cached_file.includes(file_url)) {
-                                            this.cached_file.push(file_url);
-                                        }
-                                    } catch (error) {
-                                        console.log(error)
-                                        //don't need it because player will handle it
-                                    }
-                                });
+                            const downloadOk = await downloadPromise;
+                            // Anti-hijack: if user pressed Stop or Skip to another track, only cache silently
+                            if (requestId !== this.playYTRequestId) {
+                                console.log(downloadOk
+                                    ? `Background download cached:${file_name}`
+                                    : `Background download failed:${file_name}`);
+                                return;
+                            }
+                            if (!downloadOk) {
+                                this.next_song(true);
+                                return;
+                            }
+                            try {
+                                await this.play_local_stream(file_url, begin_t);
+                            } catch (error) {
+                                console.log(error);
+                                //don't need it because player will handle it
+                            }
 
                         } else {
                             try {
                                 await this.play_local_stream(file_url, begin_t);
                             } catch (error) {
-                                this.play_YT_url(track, begin_t, true, true);
+                                this.play_YT_url(track, begin_t, true, true, requestId);
                             }
                         }
 

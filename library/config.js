@@ -60,6 +60,9 @@ const config = {
     // Queue 分頁每頁顯示的待播曲目數（實際上限會限制為 9，加上置頂播放中曲目最多 10 張 Embed）
     show_queue_len: 5,
 
+    // 預設封面／面板圖片路徑（用於控制面板、/help 以及無內嵌封面音檔的 VLC 串流縮圖）
+    defaultCoverImage: './assets/disgust.png',
+
     // --- 網路廣播 / HTTP 保活 ---
     // 是否啟動 Express HTTP 伺服器，提供 /<index>.hls 音訊串流、/<index>.m3u 清單與 / 保活端點
     webAwakeLock: false,

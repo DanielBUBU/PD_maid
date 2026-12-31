@@ -68,11 +68,13 @@ const {
     clear_console,
     YTCache,
     show_queue_len,
+    defaultCoverImage,
     webAwakeLock,
     OPUSDownload,
     DEFAULT_BOT_PRESENCE,
 } = require('../library/config');
 const { isAuthedUser } = require('../library/discordHelpers');
+const { createTrackFfmetadataFile, OggPageSplitter } = require('../library/oggCoverHelper');
 
 var initPlayer = createAudioPlayer({
     behaviors: {
@@ -469,6 +471,12 @@ class discord_music {
      * @type {Set<import('http').ServerResponse>}
      */
     webClients = new Set();
+    /**
+     * Cached Ogg header pages (OpusHead + OpusTags with cover art) of the currently playing track
+     * so VLC clients joining mid-song immediately receive artwork & metadata.
+     * @type {Buffer[]}
+     */
+    currentOggHeaderPages = [];
     port
 
     /**
@@ -495,10 +503,18 @@ class discord_music {
                     return;
                 }
                 res.writeHead(200, {
+                    'Content-Type': 'audio/ogg',
                     'Cache-Control': 'no-cache',
                     'Connection': 'keep-alive',
                 });
                 res.flushHeaders();
+
+                // Replay current track's Ogg header pages (OpusHead + OpusTags) for mid-song joins
+                for (const headerPage of this.currentOggHeaderPages) {
+                    if (!res.writableEnded && !res.destroyed) {
+                        res.write(headerPage);
+                    }
+                }
 
                 this.webClients.add(res);
                 console.log(`${processIndex})web Client connected (active: ${this.webClients.size})`);
@@ -817,6 +833,7 @@ class discord_music {
     reset_music_parms() {
         this.queue = [];
         this.nowplaying = -1;
+        this.currentOggHeaderPages = [];
     }
 
     clearAll(args) {
@@ -940,7 +957,8 @@ class discord_music {
 
 
 
-        const file = new AttachmentBuilder('./assets/disgust.png');
+        const panelCoverName = path.basename(defaultCoverImage);
+        const file = new AttachmentBuilder(defaultCoverImage, { name: panelCoverName });
 
 
         const row1 = new ActionRowBuilder()
@@ -983,7 +1001,7 @@ class discord_music {
             //.setURL('https://discord.js.org/')
             //.setAuthor('Some name', 'https://i.imgur.com/wSTFkRM.png', 'https://discord.js.org')
             .setDescription('Control music function here')
-            .setThumbnail('attachment://disgust.png')
+            .setThumbnail(`attachment://${panelCoverName}`)
             .addFields([
                 { name: 'Loop mode', value: loop_mode_str },
                 { name: 'Total queue', value: queue_str },
@@ -1322,7 +1340,7 @@ class discord_music {
 
                 this.audio_streamLV = this.createYTDLPStream(url);
 
-                this.playAudioResauce(this.wrapStreamToResauce(this.audio_streamLV, false));
+                this.playAudioResauce(await this.wrapStreamToResauce(this.audio_streamLV, false));
             } else {
 
                 if (begin_t && duration && duration <= Math.ceil(begin_t / 1000)) {
@@ -1377,10 +1395,10 @@ class discord_music {
                                     bar1.stop();
                                     console.log("Can't download YT Video:" + error);
                                     this.next_song(true);
-                                }).on('close', () => {
+                                }).on('close', async () => {
                                     bar1.stop();
                                     try {
-                                        this.play_local_stream(file_url, begin_t);
+                                        await this.play_local_stream(file_url, begin_t);
                                         if (!this.cached_file.includes(file_url)) {
                                             this.cached_file.push(file_url);
                                         }
@@ -1392,7 +1410,7 @@ class discord_music {
 
                         } else {
                             try {
-                                this.play_local_stream(file_url, begin_t);
+                                await this.play_local_stream(file_url, begin_t);
                             } catch (error) {
                                 this.play_YT_url(track, begin_t, true, true);
                             }
@@ -1410,7 +1428,7 @@ class discord_music {
                                 },
                             },
                         });
-                        this.playAudioResauce(this.wrapStreamToResauce(audio_stream, begin_t));
+                        this.playAudioResauce(await this.wrapStreamToResauce(audio_stream, begin_t));
                     }
                 }
             }
@@ -1469,12 +1487,12 @@ class discord_music {
                         this.next_song(true, this.popQueue());
                     });
                     // 'end' will be triggered once when there is no more data available
-                    response.on("end", () => {
+                    response.on("end", async () => {
                         bar1.stop();
                         console.log('Reached end of stream.');
                         this.cached_file.push(file_url);
                         try {
-                            this.play_local_stream(file_url, begin_t);
+                            await this.play_local_stream(file_url, begin_t);
                         } catch (error) {
                             console.log("[Skipping]playing local stream err", error)
                             this.next_song(true, this.popQueue());
@@ -1487,7 +1505,7 @@ class discord_music {
         } else {
             console.log("Cache searched when trying to play GD url" + search_cache);
             try {
-                this.play_local_stream_array(search_cache);
+                await this.play_local_stream_array(search_cache);
             } catch (error) {
                 this.play_GD_url(track, begin_t, true);
             }
@@ -1498,9 +1516,9 @@ class discord_music {
 
     //#region local url and stream
 
-    play_local_url(url, begin_t) {
+    async play_local_url(url, begin_t) {
         try {
-            this.play_local_stream(url, begin_t);
+            await this.play_local_stream(url, begin_t);
         } catch (error) {
             console.log("[Skipping]Can't play local url")
             console.log(error);
@@ -1509,13 +1527,13 @@ class discord_music {
     }
 
     //It will try to play the file(s) in the array until success
-    play_local_stream_array(file_array) {
+    async play_local_stream_array(file_array) {
         if (file_array.length == 0) {
             throw "PLSA_ERR";
         } else {
             var target = file_array.pop();
             try {
-                this.play_local_stream(target);
+                await this.play_local_stream(target);
             } catch (error) {
                 //when the file url got error
 
@@ -1530,7 +1548,7 @@ class discord_music {
                 }
                 //try to fetch remain urls
                 try {
-                    this.play_local_stream_array(file_array);
+                    await this.play_local_stream_array(file_array);
                 } catch (error) {
                     throw error;
                 }
@@ -1538,13 +1556,13 @@ class discord_music {
         }
     }
 
-    play_local_stream(res, begin_t) {
+    async play_local_stream(res, begin_t) {
         console.log("tring to play local url:", res);
         try {
             if (!this.is_local_url_availabe(res)) {
                 throw "File is dead";
             }
-            this.playAudioResauce(this.wrapStreamToResauce(fs.createReadStream(res), begin_t));
+            this.playAudioResauce(await this.wrapStreamToResauce(fs.createReadStream(res), begin_t, res));
         } catch (error) {
             throw error;
         }
@@ -1861,29 +1879,56 @@ class discord_music {
 
     //#region objAndCommandWarpers
     /**
-     * 
-     * @param {Transform}stream
-     * @param {Number|Boolean}BT
-     * @returns {AudioResource}
+     * Wrap an audio stream into Ogg/Opus (with TITLE, ARTIST & METADATA_BLOCK_PICTURE when webAwakeLock is on).
+     * @param {import('stream').Readable} stream
+     * @param {Number|Boolean} [BT=false]
+     * @param {String|null} [localFilePath=null]
+     * @returns {Promise<AudioResource>}
      */
-    wrapStreamToResauce(stream, BT = false) {
+    async wrapStreamToResauce(stream, BT = false, localFilePath = null) {
+        let metaFile = null;
         try {
+            const currentTrack = this.normalizeTrack(this.queue[this.nowplaying]);
+            if (webAwakeLock) {
+                metaFile = await createTrackFfmetadataFile(currentTrack, localFilePath, defaultCoverImage);
+            }
+
             var streamOpt;
-            var ffmpeg_audio_stream_C = fluentffmpeg(stream)
+            var ffmpeg_audio_stream_C = fluentffmpeg(stream);
             var audio_resauce;
             //begin time
             if (BT) {
-
                 console.log("Set BT:" + Math.ceil(BT / 1000));
-                ffmpeg_audio_stream_C.seekInput(Math.ceil(BT / 1000))
+                ffmpeg_audio_stream_C.seekInput(Math.ceil(BT / 1000));
             }
+            if (metaFile) {
+                ffmpeg_audio_stream_C
+                    .input(metaFile.metaPath)
+                    .inputFormat('ffmetadata')
+                    .outputOptions([
+                        '-map', '0:a',
+                        '-map_metadata:s:a:0', '1',
+                        '-page_duration', '200000',
+                    ]);
+            } else {
+                ffmpeg_audio_stream_C.outputOptions([
+                    '-map', '0:a',
+                    '-page_duration', '200000',
+                ]);
+            }
+
             ffmpeg_audio_stream_C
-                .toFormat('hls')
+                .audioCodec('libopus')
                 .audioChannels(2)
                 .audioFrequency(48000)
-                .audioBitrate('1536k');
+                .audioBitrate('128k')
+                .toFormat('ogg');
 
+            ffmpeg_audio_stream_C.on("end", () => {
+                metaFile?.cleanup();
+            });
             ffmpeg_audio_stream_C.on("error", (error) => {
+                metaFile?.cleanup();
                 this.handling_vc_err = true;
                 console.log("ffmpegErr" + error);
                 if (error.outputStreamError) {
@@ -1902,17 +1947,28 @@ class discord_music {
                 this.playingErrorHandling(audio_resauce, error);
             });
             streamOpt = ffmpeg_audio_stream_C.pipe();
-            //pass data to http server
+            streamOpt.once("close", () => {
+                metaFile?.cleanup();
+            });
+            //pass complete OggS pages to http server & cache header pages for mid-song joins
             if (webAwakeLock) {
+                const oggSplitter = new OggPageSplitter((page, { isBos, isHeaderPage }) => {
+                    if (isBos) {
+                        this.currentOggHeaderPages = [page];
+                    } else if (isHeaderPage) {
+                        this.currentOggHeaderPages.push(page);
+                    }
+                    this.broadcastWebAudio(page);
+                });
                 streamOpt.on("data", (chunk) => {
-                    this.broadcastWebAudio(chunk);
+                    oggSplitter.push(chunk);
                 });
                 streamOpt.on("end", () => {
                     console.log("streamEnd");
                 });
             }
             audio_resauce = createAudioResource(
-                streamOpt, { inputType: StreamType.Arbitrary, silencePaddingFrames: 10 }
+                streamOpt, { inputType: StreamType.OggOpus, silencePaddingFrames: 10 }
             );
 
             audio_resauce.metadata = this.queue[this.nowplaying];
@@ -1928,6 +1984,7 @@ class discord_music {
                 }
             });
         } catch (error) {
+            metaFile?.cleanup();
             console.log("ERRwhenwarp");
             console.log(error)
             throw error;

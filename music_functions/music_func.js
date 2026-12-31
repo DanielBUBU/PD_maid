@@ -37,6 +37,7 @@ const {
 var path = require('path');
 const fs = require('fs');
 const https = require('https');
+const { Transform } = require('stream');
 const cliProgress = require('cli-progress');
 var Meta = require('html-metadata-parser');
 const ytdl = require("@distube/ytdl-core");
@@ -74,7 +75,7 @@ const {
     DEFAULT_BOT_PRESENCE,
 } = require('../library/config');
 const { isAuthedUser } = require('../library/discordHelpers');
-const { createTrackFfmetadataFile, OggPageSplitter } = require('../library/oggCoverHelper');
+const { createTrackCoverFile } = require('../library/coverHelper');
 
 var initPlayer = createAudioPlayer({
     behaviors: {
@@ -84,9 +85,39 @@ var initPlayer = createAudioPlayer({
 });
 
 const MAX_WEB_CLIENT_BUFFER_BYTES = 1024 * 1024;
+const MPEGTS_PACKET_SIZE = 188;
+const MPEGTS_PCR_WRAP_SECONDS = 8589934592 / 90000; // 2^33 / 90kHz (~26.5h)
+const MPEGTS_MUX_DELAY_SECONDS = 1.4;
 const MAX_MESSAGE_EMBEDS_CHARS = 5800;
 const ALLOWED_AUDIO_EXTS = new Set(["mp3", "wav", "flac", "webm", "mp4", "mkv", "opus"]);
 const LOOP_MODE_LABELS = ["None", "🔂Single", "🔁Multiple"];
+
+/**
+ * Scan 188-byte aligned MPEG-TS packets and return the highest PCR timestamp in seconds (-1 if none).
+ * @param {Buffer} buf
+ * @returns {number}
+ */
+function scanMaxMpegTsPcrSeconds(buf) {
+    let maxPcr = -1;
+    for (let i = 0; i + MPEGTS_PACKET_SIZE <= buf.length; i += MPEGTS_PACKET_SIZE) {
+        if (buf[i] !== 0x47) continue;
+        const afc = (buf[i + 3] >> 4) & 0x03;
+        if (afc === 2 || afc === 3) {
+            const afLen = buf[i + 4];
+            if (afLen >= 7 && (buf[i + 5] & 0x10)) {
+                const pcrBase =
+                    (buf[i + 6] * 33554432) +
+                    ((buf[i + 7] << 17) >>> 0) +
+                    ((buf[i + 8] << 9) >>> 0) +
+                    ((buf[i + 9] << 1) >>> 0) +
+                    (buf[i + 10] >>> 7);
+                const sec = pcrBase / 90000;
+                if (sec > maxPcr) maxPcr = sec;
+            }
+        }
+    }
+    return maxPcr;
+}
 
 /**
  * Unified Track class encapsulating metadata and track-level operations.
@@ -471,12 +502,8 @@ class discord_music {
      * @type {Set<import('http').ServerResponse>}
      */
     webClients = new Set();
-    /**
-     * Cached Ogg header pages (OpusHead + OpusTags with cover art) of the currently playing track
-     * so VLC clients joining mid-song immediately receive artwork & metadata.
-     * @type {Buffer[]}
-     */
-    currentOggHeaderPages = [];
+    webStreamMaxPcrSec = 0;
+    webStreamLastPacketMs = 0;
     port
 
     /**
@@ -503,18 +530,10 @@ class discord_music {
                     return;
                 }
                 res.writeHead(200, {
-                    'Content-Type': 'audio/ogg',
                     'Cache-Control': 'no-cache',
                     'Connection': 'keep-alive',
                 });
                 res.flushHeaders();
-
-                // Replay current track's Ogg header pages (OpusHead + OpusTags) for mid-song joins
-                for (const headerPage of this.currentOggHeaderPages) {
-                    if (!res.writableEnded && !res.destroyed) {
-                        res.write(headerPage);
-                    }
-                }
 
                 this.webClients.add(res);
                 console.log(`${processIndex})web Client connected (active: ${this.webClients.size})`);
@@ -566,6 +585,29 @@ class discord_music {
     //update last interaction/message channel
     set_last_at_channel(channel) {
         this.last_at_channel = channel;
+    }
+
+    /**
+     * Compute monotonic MPEG-TS -output_ts_offset so consecutive songs keep advancing PCR smoothly
+     * for connected VLC clients without triggering pts_delay inflation or buffering stalls.
+     * @returns {number}
+     */
+    getNextWebStreamTsOffset() {
+        if (this.webClients.size === 0 || this.webStreamMaxPcrSec <= 0) {
+            this.webStreamMaxPcrSec = 0;
+            this.webStreamLastPacketMs = 0;
+            return 0;
+        }
+        const idleSec = this.webStreamLastPacketMs > 0
+            ? Math.max(0, (Date.now() - this.webStreamLastPacketMs) / 1000)
+            : 0;
+        const targetPcr = this.webStreamMaxPcrSec + Math.max(0.05, Math.min(idleSec, 60));
+        if (targetPcr >= MPEGTS_PCR_WRAP_SECONDS - 3600) {
+            this.webStreamMaxPcrSec = 0;
+            this.webStreamLastPacketMs = 0;
+            return 0;
+        }
+        return Number(Math.max(0, targetPcr - MPEGTS_MUX_DELAY_SECONDS).toFixed(3));
     }
 
     /**
@@ -675,7 +717,7 @@ class discord_music {
         try {
             if (!next_song_track) {
                 const currentTrack = this.queue[this.nowplaying];
-                if (currentTrack != undefined && currentTrack.source === 'ytdlp' && currentTrack.isLive) {
+                if (!force && currentTrack != undefined && currentTrack.source === 'ytdlp' && currentTrack.isLive) {
                     // Live tracks have TTL = 0: re-check live status right when idle/reconnecting
                     const alive = await this.refreshYtDlpTrack(currentTrack);
                     is_LIVE = alive && currentTrack.isLive;
@@ -833,7 +875,6 @@ class discord_music {
     reset_music_parms() {
         this.queue = [];
         this.nowplaying = -1;
-        this.currentOggHeaderPages = [];
     }
 
     clearAll(args) {
@@ -1629,7 +1670,8 @@ class discord_music {
         } catch (error) {
 
         }
-        this.YTDLPAbortController = new AbortController();
+        const controller = new AbortController();
+        this.YTDLPAbortController = controller;
         return ytDlpWrap.execStream(
             [
                 '--js-runtimes',
@@ -1641,8 +1683,13 @@ class discord_music {
                 'bestaudio[acodec=opus]/bestaudio[ext=aac]/bestaudio/best',
                 url
             ], {},
-            this.YTDLPAbortController.signal
-        ).on("error", (e) => { console.log("YTDLPLiveErr") });
+            controller.signal
+        ).on("error", (e) => {
+            if (controller.signal.aborted) {
+                return;
+            }
+            console.log("YTDLPLiveErr");
+        });
     }
 
 
@@ -1879,18 +1926,26 @@ class discord_music {
 
     //#region objAndCommandWarpers
     /**
-     * Wrap an audio stream into Ogg/Opus (with TITLE, ARTIST & METADATA_BLOCK_PICTURE when webAwakeLock is on).
+     * Wrap an audio/video stream into MPEG-TS:
+     * - Live streams & video files preserve their native video track for VLC.
+     * - Audio-only tracks loop their cover at low 2fps (-shortest) so PCR stays continuous on PID 0x100.
+     * - Uses a Transform tap to preserve Node.js backpressure, 188-byte TS alignment, and monotonic PCR tracking.
      * @param {import('stream').Readable} stream
      * @param {Number|Boolean} [BT=false]
      * @param {String|null} [localFilePath=null]
      * @returns {Promise<AudioResource>}
      */
     async wrapStreamToResauce(stream, BT = false, localFilePath = null) {
-        let metaFile = null;
+        let coverFile = null;
         try {
             const currentTrack = this.normalizeTrack(this.queue[this.nowplaying]);
-            if (webAwakeLock) {
-                metaFile = await createTrackFfmetadataFile(currentTrack, localFilePath, defaultCoverImage);
+            const liveAbortSignal = currentTrack?.isLive ? this.YTDLPAbortController?.signal : null;
+            const hasNativeVideo = Boolean(
+                currentTrack?.isLive || /\.(mp4|mkv)$/i.test(localFilePath || currentTrack?.url || '')
+            );
+
+            if (webAwakeLock && !hasNativeVideo) {
+                coverFile = await createTrackCoverFile(currentTrack, localFilePath, defaultCoverImage);
             }
 
             var streamOpt;
@@ -1901,34 +1956,81 @@ class discord_music {
                 console.log("Set BT:" + Math.ceil(BT / 1000));
                 ffmpeg_audio_stream_C.seekInput(Math.ceil(BT / 1000));
             }
-            if (metaFile) {
+
+            const highQualityAudioOpts = ['-c:a', 'libopus', '-b:a', '510k', '-vbr', 'on'];
+            const tsOffsetSec = webAwakeLock ? this.getNextWebStreamTsOffset() : 0;
+            const mpegtsStreamOpts = [
+                '-output_ts_offset', String(tsOffsetSec),
+                '-mpegts_flags', '+initial_discontinuity+resend_headers',
+                '-pat_period', '0.2',
+            ];
+
+            if (webAwakeLock && hasNativeVideo) {
+                // Preserve live video / native video track for VLC (Video=0x100, Audio=0x101)
                 ffmpeg_audio_stream_C
-                    .input(metaFile.metaPath)
-                    .inputFormat('ffmetadata')
+                    .outputOptions([
+                        '-map', '0:v?',
+                        '-map', '0:a',
+                        '-streamid', '0:256',
+                        '-streamid', '1:257',
+                        '-c:v', 'libx264',
+                        '-preset', 'ultrafast',
+                        '-tune', 'zerolatency',
+                        '-pix_fmt', 'yuv420p',
+                        ...highQualityAudioOpts,
+                        ...mpegtsStreamOpts,
+                    ])
+                    .audioChannels(2)
+                    .audioFrequency(48000)
+                    .toFormat('mpegts');
+            } else if (webAwakeLock && coverFile) {
+                // Loop static cover at low 2fps (-shortest) so PCR on PID 0x100 keeps advancing for VLC
+                // (prevents VLC stalling at Buffering 0% on live->audio switch and lets mid-song clients see the cover)
+                ffmpeg_audio_stream_C
+                    .input(coverFile.coverPath)
+                    .inputOptions(['-loop', '1', '-framerate', '2'])
+                    .outputOptions([
+                        '-shortest',
+                        '-map', '1:v',
+                        '-map', '0:a',
+                        '-streamid', '0:256',
+                        '-streamid', '1:257',
+                        '-c:v', 'libx264',
+                        '-preset', 'ultrafast',
+                        '-tune', 'zerolatency',
+                        '-crf', '28',
+                        '-g', '4',
+                        '-x264-params', 'rc-lookahead=0:bframes=0:aud=1',
+                        '-pix_fmt', 'yuv420p',
+                        '-vf', 'scale=640:360:force_original_aspect_ratio=decrease,pad=640:360:(ow-iw)/2:(oh-ih)/2',
+                        ...highQualityAudioOpts,
+                        ...mpegtsStreamOpts,
+                    ])
+                    .audioChannels(2)
+                    .audioFrequency(48000)
+                    .toFormat('mpegts');
+            } else {
+                // Audio-only fallback still locks Audio PID to 0x101 so it never collides with Video PID 0x100
+                ffmpeg_audio_stream_C
                     .outputOptions([
                         '-map', '0:a',
-                        '-map_metadata:s:a:0', '1',
-                        '-page_duration', '200000',
-                    ]);
-            } else {
-                ffmpeg_audio_stream_C.outputOptions([
-                    '-map', '0:a',
-                    '-page_duration', '200000',
-                ]);
+                        '-streamid', '0:257',
+                        ...highQualityAudioOpts,
+                        ...mpegtsStreamOpts,
+                    ])
+                    .audioChannels(2)
+                    .audioFrequency(48000)
+                    .toFormat('mpegts');
             }
 
-            ffmpeg_audio_stream_C
-                .audioCodec('libopus')
-                .audioChannels(2)
-                .audioFrequency(48000)
-                .audioBitrate('128k')
-                .toFormat('ogg');
-
             ffmpeg_audio_stream_C.on("end", () => {
-                metaFile?.cleanup();
+                coverFile?.cleanup();
             });
             ffmpeg_audio_stream_C.on("error", (error) => {
-                metaFile?.cleanup();
+                coverFile?.cleanup();
+                if (liveAbortSignal?.aborted) {
+                    return;
+                }
                 this.handling_vc_err = true;
                 console.log("ffmpegErr" + error);
                 if (error.outputStreamError) {
@@ -1948,27 +2050,47 @@ class discord_music {
             });
             streamOpt = ffmpeg_audio_stream_C.pipe();
             streamOpt.once("close", () => {
-                metaFile?.cleanup();
+                coverFile?.cleanup();
             });
-            //pass complete OggS pages to http server & cache header pages for mid-song joins
+
+            // Use a Transform tap instead of streamOpt.on('data') so backpressure flows smoothly,
+            // while keeping broadcast chunks 188-byte MPEG-TS aligned and tracking PCR for seamless switches.
+            let resourceStream = streamOpt;
             if (webAwakeLock) {
-                const oggSplitter = new OggPageSplitter((page, { isBos, isHeaderPage }) => {
-                    if (isBos) {
-                        this.currentOggHeaderPages = [page];
-                    } else if (isHeaderPage) {
-                        this.currentOggHeaderPages.push(page);
-                    }
-                    this.broadcastWebAudio(page);
+                let tsRemainder = Buffer.alloc(0);
+                const tapStream = new Transform({
+                    transform: (chunk, encoding, callback) => {
+                        const data = tsRemainder.length > 0 ? Buffer.concat([tsRemainder, chunk]) : chunk;
+                        let offset = 0;
+                        while (offset < data.length && data[offset] !== 0x47) {
+                            offset++;
+                        }
+                        const usable = Math.floor((data.length - offset) / MPEGTS_PACKET_SIZE) * MPEGTS_PACKET_SIZE;
+                        if (usable > 0) {
+                            const aligned = data.subarray(offset, offset + usable);
+                            const maxPcr = scanMaxMpegTsPcrSeconds(aligned);
+                            if (maxPcr >= 0) {
+                                this.webStreamLastPacketMs = Date.now();
+                                if (maxPcr > this.webStreamMaxPcrSec) {
+                                    this.webStreamMaxPcrSec = maxPcr;
+                                }
+                            }
+                            this.broadcastWebAudio(aligned);
+                            tsRemainder = data.subarray(offset + usable);
+                        } else {
+                            tsRemainder = data.subarray(offset);
+                        }
+                        callback(null, chunk);
+                    },
                 });
-                streamOpt.on("data", (chunk) => {
-                    oggSplitter.push(chunk);
-                });
+                streamOpt.pipe(tapStream);
                 streamOpt.on("end", () => {
                     console.log("streamEnd");
                 });
+                resourceStream = tapStream;
             }
             audio_resauce = createAudioResource(
-                streamOpt, { inputType: StreamType.OggOpus, silencePaddingFrames: 10 }
+                resourceStream, { inputType: StreamType.Arbitrary, silencePaddingFrames: 10 }
             );
 
             audio_resauce.metadata = this.queue[this.nowplaying];
@@ -1984,7 +2106,7 @@ class discord_music {
                 }
             });
         } catch (error) {
-            metaFile?.cleanup();
+            coverFile?.cleanup();
             console.log("ERRwhenwarp");
             console.log(error)
             throw error;
